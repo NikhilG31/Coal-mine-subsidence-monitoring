@@ -18,10 +18,12 @@ from app.config import (
     NOTIFY_ALLOW_HTTP_WEBHOOK,
     get_configured_channels,
     validate_jwt_secret,
+    validate_telegram_encryption_key,
 )
 
 # Enforce fail-fast secret validation at startup
 validate_jwt_secret()
+validate_telegram_encryption_key()
 
 if ALLOW_UNKEYED_INGEST:
     logging.getLogger("uvicorn.error").warning(

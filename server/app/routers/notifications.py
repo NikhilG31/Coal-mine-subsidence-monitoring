@@ -13,7 +13,9 @@ from app.models.mine import Mine
 from app.models.notification_log import NotificationLog
 from app.models.notification_settings import NotificationSettings
 from app.models.user import User
+from app.models.user_notification_settings import UserNotificationSettings
 from app.schemas.notifications import (
+    TELEGRAM_BOT_TOKEN_REGEX,
     TELEGRAM_CHAT_ID_REGEX,
     WHATSAPP_TO_REGEX,
     ChannelsConfiguredView,
@@ -21,10 +23,14 @@ from app.schemas.notifications import (
     NotificationSettingsResponse,
     NotificationTestResponse,
     UpdateNotificationSettingsRequest,
+    UserTelegramConfigRequest,
+    UserTelegramConfigResponse,
+    UserTelegramTestResponse,
     mask_telegram_chat_id,
     mask_webhook_url,
     mask_whatsapp,
 )
+from app.security.crypto import decrypt_secret, encrypt_secret, mask_bot_token
 from app.security.dependencies import (
     get_allowed_mine_ids,
     get_current_user,
@@ -35,17 +41,24 @@ from app.security.rate_limit import (
     record_notify_test_attempt,
 )
 from app.security.roles import ROLE_MANAGER, SUPERIOR_ROLES
-from app.services import clock, notification_service
+from app.services import clock, notification_channels, notification_service
 from app.services.audit import record_audit
 from app.services.webhook_guard import validate_webhook_url
 
 _webhook_resolver = None
+_telegram_transport = None
 
 
 def set_webhook_resolver(resolver):
     """Sets an optional injectable resolver for webhook destination validation (e.g. in tests)."""
     global _webhook_resolver
     _webhook_resolver = resolver
+
+
+def set_telegram_transport(transport):
+    """Sets an optional injectable httpx transport for Telegram API calls (e.g. in tests)."""
+    global _telegram_transport
+    _telegram_transport = transport
 
 router = APIRouter(tags=["notifications"])
 
@@ -359,3 +372,219 @@ def api_get_notifications_log(
         )
         for r in records
     ]
+
+
+# =============================================================================
+# 5. PER-USER TELEGRAM CONFIGURATION & TEST (ALL AUTHENTICATED ROLES, SELF-ONLY)
+# =============================================================================
+
+def _format_user_telegram_response(cfg: Optional[UserNotificationSettings]) -> UserTelegramConfigResponse:
+    """Formats masked per-user Telegram configuration response (never includes raw token)."""
+    if not cfg:
+        return UserTelegramConfigResponse(
+            configured=False,
+            enabled=False,
+            bot_token_masked=None,
+            chat_id=None,
+            updated_at=None,
+        )
+    configured = bool(cfg.telegram_bot_token_enc and cfg.telegram_chat_id)
+    return UserTelegramConfigResponse(
+        configured=configured,
+        enabled=bool(cfg.telegram_enabled and configured),
+        bot_token_masked=cfg.telegram_bot_token_masked,
+        chat_id=cfg.telegram_chat_id,
+        updated_at=cfg.updated_at,
+    )
+
+
+@router.get(
+    "/api/notifications/config",
+    response_model=UserTelegramConfigResponse,
+)
+def api_get_my_telegram_config(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Returns the authenticated user's own masked Telegram notification configuration."""
+    cfg = (
+        db.query(UserNotificationSettings)
+        .filter(UserNotificationSettings.user_id == user.id)
+        .first()
+    )
+    return _format_user_telegram_response(cfg)
+
+
+@router.put(
+    "/api/notifications/config",
+    response_model=UserTelegramConfigResponse,
+)
+def api_put_my_telegram_config(
+    req: UserTelegramConfigRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Saves or updates the authenticated user's own encrypted Telegram bot token and chat ID."""
+    cfg = (
+        db.query(UserNotificationSettings)
+        .filter(UserNotificationSettings.user_id == user.id)
+        .first()
+    )
+
+    raw_token = req.bot_token.strip() if req.bot_token is not None else None
+    raw_chat = req.chat_id.strip() if req.chat_id is not None else None
+
+    token_enc = cfg.telegram_bot_token_enc if cfg else None
+    token_masked = cfg.telegram_bot_token_masked if cfg else None
+    chat_id = cfg.telegram_chat_id if cfg else None
+
+    if raw_token is not None:
+        if raw_token == "":
+            token_enc = None
+            token_masked = None
+        else:
+            if not TELEGRAM_BOT_TOKEN_REGEX.match(raw_token):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Invalid Telegram bot token format (expected <digits>:<secret>)",
+                )
+            token_enc = encrypt_secret(raw_token)
+            token_masked = mask_bot_token(raw_token)
+
+    if raw_chat is not None:
+        if raw_chat == "":
+            chat_id = None
+        else:
+            if not TELEGRAM_CHAT_ID_REGEX.match(raw_chat):
+                raise HTTPException(status_code=422, detail="Invalid Telegram chat ID format")
+            chat_id = raw_chat
+
+    if req.enabled and (not token_enc or not chat_id):
+        raise HTTPException(
+            status_code=422,
+            detail="Both Telegram bot token and chat ID are required when enabled",
+        )
+
+    now = clock.utcnow()
+    if not cfg:
+        cfg = UserNotificationSettings(
+            user_id=user.id,
+            telegram_bot_token_enc=token_enc,
+            telegram_bot_token_masked=token_masked,
+            telegram_chat_id=chat_id,
+            telegram_enabled=bool(req.enabled),
+            updated_at=now,
+        )
+        db.add(cfg)
+    else:
+        cfg.telegram_bot_token_enc = token_enc
+        cfg.telegram_bot_token_masked = token_masked
+        cfg.telegram_chat_id = chat_id
+        cfg.telegram_enabled = bool(req.enabled)
+        cfg.updated_at = now
+
+    record_audit(
+        db=db,
+        user=user,
+        action="notification.user_config_update",
+        entity="user_notification_settings",
+        entity_id=user.id,
+        detail={"enabled": bool(req.enabled), "configured": bool(token_enc and chat_id)},
+        company_id=user.company_id,
+    )
+    db.commit()
+    db.refresh(cfg)
+    return _format_user_telegram_response(cfg)
+
+
+@router.delete(
+    "/api/notifications/config",
+    response_model=UserTelegramConfigResponse,
+)
+def api_delete_my_telegram_config(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Clears the authenticated user's own stored Telegram configuration."""
+    cfg = (
+        db.query(UserNotificationSettings)
+        .filter(UserNotificationSettings.user_id == user.id)
+        .first()
+    )
+    if cfg:
+        db.delete(cfg)
+    record_audit(
+        db=db,
+        user=user,
+        action="notification.user_config_clear",
+        entity="user_notification_settings",
+        entity_id=user.id,
+        detail={"cleared": bool(cfg)},
+        company_id=user.company_id,
+    )
+    db.commit()
+    return _format_user_telegram_response(None)
+
+
+@router.post(
+    "/api/notifications/test",
+    response_model=UserTelegramTestResponse,
+)
+def api_test_my_telegram(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Sends a live test Telegram message using the authenticated user's own stored credentials."""
+    retry_after = check_notify_test_rate_limit(user.id)
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded for test notifications",
+            headers={"Retry-After": str(retry_after)},
+        )
+    record_notify_test_attempt(user.id)
+
+    cfg = (
+        db.query(UserNotificationSettings)
+        .filter(UserNotificationSettings.user_id == user.id)
+        .first()
+    )
+    if not cfg or not cfg.telegram_bot_token_enc or not cfg.telegram_chat_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Configure your Telegram bot token and chat ID before testing",
+        )
+
+    try:
+        token = decrypt_secret(cfg.telegram_bot_token_enc)
+    except ValueError:
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to decrypt stored Telegram bot token; please re-save it",
+        )
+
+    now = clock.utcnow()
+    msg = (
+        f"[TEST ALERT] Mine Monitoring Telegram connection verified for user "
+        f"{user.username} at {now.strftime('%Y-%m-%d %H:%M:%S UTC')}."
+    )
+    res = notification_channels.send(
+        channel="telegram",
+        destination=cfg.telegram_chat_id,
+        message=msg,
+        now=now,
+        transport=_telegram_transport,
+        bot_token=token,
+    )
+
+    record_audit(
+        db=db,
+        user=user,
+        action="notification.user_test",
+        entity="user_notification_settings",
+        entity_id=user.id,
+        detail={"ok": res.ok, "detail": res.detail},
+        company_id=user.company_id,
+    )
+    db.commit()
+    return UserTelegramTestResponse(ok=res.ok, detail=res.detail)

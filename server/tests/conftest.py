@@ -42,6 +42,9 @@ if not db_name.endswith("_test"):
 # Point DATABASE_URL to TEST_DATABASE_URL and disable background watchdog thread BEFORE importing app
 os.environ["DATABASE_URL"] = TEST_DB_URL
 os.environ["WATCHDOG_ENABLED"] = "false"
+if not os.environ.get("TELEGRAM_ENCRYPTION_KEY") or "change_me" in os.environ.get("TELEGRAM_ENCRYPTION_KEY", "").lower():
+    from cryptography.fernet import Fernet
+    os.environ["TELEGRAM_ENCRYPTION_KEY"] = Fernet.generate_key().decode("utf-8")
 
 from alembic import command
 from alembic.config import Config
@@ -67,16 +70,18 @@ def apply_migrations():
 def clean_database():
     """Truncates all tables between test cases for absolute isolation."""
     from app.routers.ingest import _https_warning_timestamps, _unkeyed_warning_timestamps
+    from app.services.node_command_service import clear_gateway_transport_state
     from app.services.report_service import _USER_REPORT_TIMESTAMPS
     _https_warning_timestamps.clear()
     _unkeyed_warning_timestamps.clear()
     _USER_REPORT_TIMESTAMPS.clear()
+    clear_gateway_transport_state()
 
     def _truncate():
         with engine.connect() as conn:
             conn.execute(
                 text(
-                    "TRUNCATE TABLE notification_log, notification_settings, mine_production, mine_contacts, worker_reports, node_commands, incident_roster, incidents, check_flags, check_events, qr_tokens, assignments, worker_profiles, alerts, audit_log, readings, nodes, gateways, "
+                    "TRUNCATE TABLE user_notification_settings, hazard_events, user_tunnels, notification_log, notification_settings, mine_production, mine_contacts, worker_reports, node_commands, incident_roster, incidents, check_flags, check_events, qr_tokens, assignments, worker_profiles, alerts, audit_log, readings, nodes, gateways, "
                     "user_mines, users, tunnels, mines, companies RESTART IDENTITY CASCADE;"
                 )
             )
@@ -88,6 +93,7 @@ def clean_database():
     _https_warning_timestamps.clear()
     _unkeyed_warning_timestamps.clear()
     _USER_REPORT_TIMESTAMPS.clear()
+    clear_gateway_transport_state()
 
 
 @pytest.fixture

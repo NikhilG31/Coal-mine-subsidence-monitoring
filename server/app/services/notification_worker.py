@@ -16,6 +16,8 @@ from app.config import (
 )
 from app.models.mine import Mine
 from app.models.notification_settings import NotificationSettings
+from app.models.user_notification_settings import UserNotificationSettings
+from app.security.crypto import decrypt_secret
 from app.services import clock
 from app.services.notification_channels import SendResult, send
 from app.services.notification_service import (
@@ -70,17 +72,64 @@ def run_notification_cycle(
             mine = db.query(Mine).filter(Mine.id == row.mine_id).first()
 
             dest: Optional[str] = None
+            bot_token: Optional[str] = None
             if row.channel == "telegram":
-                dest = settings.telegram_chat_id if settings else None
+                if row.user_id is None:
+                    mark_failed(db, row.id, "Per-user Telegram settings required")
+                    db.commit()
+                    counts["failed"] += 1
+                    logger.warning(
+                        "Notification delivery failed: id=%d channel=telegram reason=missing_user_id",
+                        row.id,
+                    )
+                    continue
+                user_cfg = (
+                    db.query(UserNotificationSettings)
+                    .filter(UserNotificationSettings.user_id == row.user_id)
+                    .first()
+                )
+                if (
+                    not user_cfg
+                    or not user_cfg.telegram_enabled
+                    or not user_cfg.telegram_bot_token_enc
+                    or not user_cfg.telegram_chat_id
+                ):
+                    mark_failed(db, row.id, "User Telegram not configured or disabled")
+                    db.commit()
+                    counts["failed"] += 1
+                    logger.warning(
+                        "Notification delivery failed: id=%d channel=telegram user_id=%d reason=not_configured",
+                        row.id,
+                        row.user_id,
+                    )
+                    continue
+                try:
+                    bot_token = decrypt_secret(user_cfg.telegram_bot_token_enc)
+                except ValueError:
+                    mark_failed(db, row.id, "Telegram token decryption failed")
+                    db.commit()
+                    counts["failed"] += 1
+                    logger.error(
+                        "Notification delivery failed: id=%d channel=telegram user_id=%d reason=decrypt_error",
+                        row.id,
+                        row.user_id,
+                    )
+                    continue
+                dest = user_cfg.telegram_chat_id
             elif row.channel == "whatsapp":
                 dest = settings.whatsapp_to if settings else None
             elif row.channel == "webhook":
                 dest = settings.webhook_url if settings else None
 
             if not dest or not dest.strip():
-                mark_failed(db, row.id, "Destination not set in mine settings")
+                mark_failed(db, row.id, "Destination not set in settings")
                 db.commit()
                 counts["failed"] += 1
+                logger.warning(
+                    "Notification delivery failed: id=%d channel=%s reason=destination_missing",
+                    row.id,
+                    row.channel,
+                )
                 continue
 
             extra = {
@@ -97,24 +146,60 @@ def run_notification_cycle(
                 transport=transport,
                 resolver=resolver,
                 extra_payload=extra,
+                bot_token=bot_token,
             )
 
             if result.ok:
                 mark_sent(db, row.id, now, result.detail)
                 counts["sent"] += 1
+                logger.info(
+                    "Notification sent: id=%d channel=%s user_id=%s event=%s detail=%s",
+                    row.id,
+                    row.channel,
+                    row.user_id,
+                    row.event,
+                    result.detail,
+                )
             elif result.retryable:
                 new_attempts = row.attempts + 1
                 if new_attempts >= NOTIFY_MAX_ATTEMPTS:
                     mark_failed(db, row.id, result.detail)
                     counts["failed"] += 1
+                    logger.error(
+                        "Notification terminal failure: id=%d channel=%s user_id=%s event=%s attempts=%d detail=%s",
+                        row.id,
+                        row.channel,
+                        row.user_id,
+                        row.event,
+                        new_attempts,
+                        result.detail,
+                    )
                 else:
                     delay_s = min(NOTIFY_BACKOFF_BASE_S * (2 ** (new_attempts - 1)), 600)
                     next_attempt = now + datetime.timedelta(seconds=delay_s)
                     mark_retry(db, row.id, next_attempt, result.detail)
                     counts["retried"] += 1
+                    logger.warning(
+                        "Notification retry scheduled: id=%d channel=%s user_id=%s event=%s attempt=%d next_s=%d detail=%s",
+                        row.id,
+                        row.channel,
+                        row.user_id,
+                        row.event,
+                        new_attempts,
+                        delay_s,
+                        result.detail,
+                    )
             else:
                 mark_failed(db, row.id, result.detail)
                 counts["failed"] += 1
+                logger.warning(
+                    "Notification non-retryable failure: id=%d channel=%s user_id=%s event=%s detail=%s",
+                    row.id,
+                    row.channel,
+                    row.user_id,
+                    row.event,
+                    result.detail,
+                )
 
             db.commit()
 

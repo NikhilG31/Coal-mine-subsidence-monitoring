@@ -4,15 +4,41 @@ Owns creating and sequencing node commands, checking pending commands for gatewa
 Must NOT handle HTTP requests, import FastAPI components, or mutate reading packets.
 """
 import datetime
-from typing import Optional
+import threading
+from typing import Dict, Optional
 from sqlalchemy.orm import Session
 
-from app.config import COMMAND_TTL_S
+from app.config import COMMAND_TTL_S, COMMANDS_REQUIRE_HTTPS
 from app.models.node import Node
 from app.models.node_command import NodeCommand
 from app.models.user import User
 from app.services.audit import record_audit
 from app.services import clock
+
+WITHHELD_HTTP_DETAIL = "withheld: gateway is using plain HTTP, see COMMANDS_REQUIRE_HTTPS"
+
+_transport_lock = threading.Lock()
+_gateway_last_https: Dict[int, bool] = {}
+
+
+def record_gateway_transport(gateway_id: int, is_https: bool) -> None:
+    """Records whether the gateway's most recent /api/ingest request arrived over HTTPS."""
+    with _transport_lock:
+        _gateway_last_https[gateway_id] = bool(is_https)
+
+
+def is_gateway_commands_withheld(gateway_id: int) -> bool:
+    """Returns True when COMMANDS_REQUIRE_HTTPS=True and gateway was last seen over plain HTTP."""
+    if not COMMANDS_REQUIRE_HTTPS:
+        return False
+    with _transport_lock:
+        return _gateway_last_https.get(gateway_id) is False
+
+
+def clear_gateway_transport_state() -> None:
+    """Clears cached gateway transport schemes (for isolated tests)."""
+    with _transport_lock:
+        _gateway_last_https.clear()
 
 
 class NodeCommandError(Exception):

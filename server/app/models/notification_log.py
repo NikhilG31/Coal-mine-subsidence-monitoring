@@ -28,6 +28,7 @@ class NotificationLog(Base):
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     mine_id = Column(Integer, ForeignKey("mines.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
     event = Column(String(20), nullable=False)
     ref_type = Column(String(16), nullable=True)
     ref_id = Column(BigInteger, nullable=True)
@@ -53,12 +54,13 @@ class NotificationLog(Base):
     dedupe_key = Column(String(120), nullable=False)
 
     mine = relationship("Mine", backref="notification_logs")
+    user = relationship("User", backref="notification_logs")
     incident = relationship("Incident", backref="notification_logs")
 
     __table_args__ = (
         UniqueConstraint("dedupe_key", "channel", name="uq_notification_dedupe"),
         CheckConstraint(
-            "event IN ('incident_open', 'incident_close', 'sos_report', 'offline_alert', 'test')",
+            "event IN ('incident_open', 'incident_close', 'sos_report', 'offline_alert', 'hazard_event', 'test')",
             name="ck_notification_log_event",
         ),
         CheckConstraint(

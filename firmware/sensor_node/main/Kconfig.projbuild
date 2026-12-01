@@ -1,0 +1,40 @@
+menu "Mine Subsidence Sensor Node Configuration"
+
+    config NODE_GATEWAY_MAC
+        string "Target Gateway Wi-Fi STA MAC (AA:BB:CC:DD:EE:FF)"
+        default "38:3E:51:57:63:50"
+        help
+            Wi-Fi STA MAC address of the ESP32 gateway receiving ESP-NOW telemetry
+            from this sensor node.
+
+    config NODE_WIFI_CHANNEL
+        int "ESP-NOW Wi-Fi Channel"
+        range 1 14
+        default 7
+        help
+            Must match the gateway's active Wi-Fi / ESP-NOW channel.
+
+    config NODE_BUZZER_PIN
+        int "Buzzer Output GPIO Pin"
+        range 0 39
+        default 23
+        help
+            GPIO pin connected to the active alarm buzzer driver.
+
+    config NODE_SOS_HOLD_MS
+        int "SOS Button Hold Duration (ms)"
+        range 300 5000
+        default 2000
+        help
+            Continuous hold duration required on the SOS button (GPIO 19) before
+            transmitting an emergency SOS packet.
+
+    config NODE_RECAL_HOLD_MS
+        int "Recalibration Button Hold Duration (ms)"
+        range 500 10000
+        default 3000
+        help
+            Continuous hold duration required on the recalibration button (GPIO 18)
+            before resetting the tilt baseline.
+
+endmenu

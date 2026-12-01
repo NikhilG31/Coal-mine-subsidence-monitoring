@@ -18,19 +18,30 @@ function escapeHtmlInc(str) {
 }
 
 // 1. Initializer & Polling
+function _getCurrentRoleLower() {
+  if (typeof currentUser !== 'undefined' && currentUser && currentUser.role) {
+    return String(currentUser.role).trim().toLowerCase();
+  }
+  if (window.currentUserRole) {
+    return String(window.currentUserRole).trim().toLowerCase();
+  }
+  const roleEl = document.getElementById('currentUserRole');
+  return roleEl ? roleEl.textContent.trim().toLowerCase() : '';
+}
+
 function initIncidents() {
-  const role = window.currentUserRole || (document.getElementById('currentUserRole') ? document.getElementById('currentUserRole').textContent.trim() : null);
+  const role = _getCurrentRoleLower();
   const btnIncidents = document.getElementById('btnIncidents');
-  
+
   if (role && (role === 'manager' || role === 'safety_officer' || role === 'engineer' || role === 'foreman')) {
     if (btnIncidents) btnIncidents.style.display = 'inline-block';
-    
+
     // Superior only UI checks
     const isSuperior = (role === 'manager' || role === 'safety_officer' || role === 'engineer');
     const bcastBtn = document.getElementById('btnOpenBroadcastForm');
     if (bcastBtn) bcastBtn.style.display = isSuperior ? 'inline-block' : 'none';
 
-    // Node drawer buzzer controls
+    // Node drawer downlink controls
     const buzzerSec = document.getElementById('drawerBuzzerSection');
     if (buzzerSec) buzzerSec.style.display = isSuperior ? 'block' : 'none';
 
@@ -53,8 +64,8 @@ async function refreshIncidents() {
     const data = await res.json();
     activeIncidents = data.incidents || [];
     updateEmergencyBanner();
-    if (document.getElementById('incidentsModal') && document.getElementById('incidentsModal').classList.contains('active')) {
-      renderIncidentsList();
+    if (document.getElementById('incidentsModal') && document.getElementById('incidentsModal').classList.contains('open')) {
+      loadAllIncidentsList();
     }
   } catch (err) {
     console.error('Error refreshing incidents:', err);
@@ -93,7 +104,7 @@ function openActiveIncidentRollCall() {
 async function openIncidentsModal() {
   const modal = document.getElementById('incidentsModal');
   if (!modal) return;
-  modal.classList.add('active');
+  modal.classList.add('open');
 
   // Load mines and tunnels for broadcast alert dropdowns
   populateBroadcastSelects();
@@ -102,7 +113,7 @@ async function openIncidentsModal() {
 
 function closeIncidentsModal() {
   const modal = document.getElementById('incidentsModal');
-  if (modal) modal.classList.remove('active');
+  if (modal) modal.classList.remove('open');
 }
 
 async function populateBroadcastSelects() {
@@ -116,7 +127,8 @@ async function populateBroadcastSelects() {
   try {
     const res = await fetch('/api/mines');
     if (res.ok) {
-      const mines = await res.json();
+      const data = await res.json();
+      const mines = Array.isArray(data) ? data : (data.mines || []);
       mines.forEach(m => {
         const opt = document.createElement('option');
         opt.value = m.id;
@@ -134,7 +146,8 @@ async function populateBroadcastSelects() {
     try {
       const res = await fetch(`/api/mines/${mineSelect.value}/tunnels`);
       if (res.ok) {
-        const tunnels = await res.json();
+        const data = await res.json();
+        const tunnels = Array.isArray(data) ? data : (data.tunnels || []);
         tunnels.forEach(t => {
           const opt = document.createElement('option');
           opt.value = t.id;
@@ -213,7 +226,7 @@ async function loadAllIncidentsList() {
       return;
     }
 
-    const role = window.currentUserRole || (document.getElementById('currentUserRole') ? document.getElementById('currentUserRole').textContent.trim() : null);
+    const role = _getCurrentRoleLower();
     const isSuperior = (role === 'manager' || role === 'safety_officer' || role === 'engineer');
 
     container.innerHTML = list.map(inc => {
@@ -316,12 +329,12 @@ function openCloseIncidentDialog(incidentId, unaccountedCount) {
   }
 
   document.getElementById('closeIncidentNote').value = '';
-  modal.classList.add('active');
+  modal.classList.add('open');
 }
 
 function closeCloseIncidentModal() {
   const modal = document.getElementById('closeIncidentModal');
-  if (modal) modal.classList.remove('active');
+  if (modal) modal.classList.remove('open');
 }
 
 async function handleCloseIncidentSubmit(event) {
@@ -367,7 +380,7 @@ async function openRollCallModal(incidentId) {
   currentRollCallIncidentId = incidentId;
   const modal = document.getElementById('rollCallModal');
   if (!modal) return;
-  modal.classList.add('active');
+  modal.classList.add('open');
 
   loadRollCallRoster();
   if (rollCallPollInterval) clearInterval(rollCallPollInterval);
@@ -376,7 +389,7 @@ async function openRollCallModal(incidentId) {
 
 function closeRollCallModal() {
   const modal = document.getElementById('rollCallModal');
-  if (modal) modal.classList.remove('active');
+  if (modal) modal.classList.remove('open');
   if (rollCallPollInterval) {
     clearInterval(rollCallPollInterval);
     rollCallPollInterval = null;
@@ -488,9 +501,64 @@ async function markWorkerAccounted(userId) {
   }
 }
 
-// 8. Node Drawer Buzzer Controls
+// 8. Node Drawer Downlink Controls (Buzzer + Resume Normal Mode)
+function updateDrawerCommandControls(node) {
+  const role = _getCurrentRoleLower();
+  const isSuperior = (role === 'manager' || role === 'safety_officer' || role === 'engineer');
+  const sec = document.getElementById('drawerBuzzerSection');
+  if (sec) sec.style.display = isSuperior ? 'block' : 'none';
+  if (!isSuperior || !node) return;
+
+  const isFast = node.fast_mode === true;
+  const isPlacedNode = node.placed !== false && node.latitude != null && node.longitude != null;
+
+  const modeEl = document.getElementById('drawerReportingMode');
+  if (modeEl) {
+    const modeText = isFast ? 'FAST (2s)' : 'NORMAL (5s)';
+    modeEl.textContent = `Mode: ${modeText} · Ack Seq: ${node.last_cmd_seq || 0}`;
+    modeEl.style.color = isFast ? 'var(--blood)' : 'var(--ink)';
+  }
+
+  const hintEl = document.getElementById('drawerUnplacedCommandHint');
+  if (hintEl) {
+    hintEl.style.display = (isFast && !isPlacedNode) ? 'block' : 'none';
+  }
+
+  const btnResume = document.getElementById('btnResumeNormal');
+  if (btnResume) {
+    btnResume.style.display = isFast ? 'inline-block' : 'none';
+    if (!isPlacedNode) {
+      btnResume.disabled = true;
+    }
+  }
+
+  const btnOn = document.getElementById('btnBuzzerOn');
+  const btnOff = document.getElementById('btnBuzzerOff');
+  if (btnOn) btnOn.disabled = !isPlacedNode;
+  if (btnOff) btnOff.disabled = !isPlacedNode;
+}
+
+function _formatCommandStatusText(cmdItem) {
+  const cmdUpper = (cmdItem.cmd || '').toUpperCase();
+  const seq = cmdItem.seq;
+  if (cmdItem.status === 'withheld') {
+    return `${cmdUpper} (seq #${seq}): ${cmdItem.status_detail || 'withheld: gateway is using plain HTTP, see COMMANDS_REQUIRE_HTTPS'}`;
+  }
+  if (cmdItem.status === 'acked') {
+    return `${cmdUpper} (seq #${seq}): DELIVERED (ACKED)`;
+  }
+  if (cmdItem.status === 'expired') {
+    return `${cmdUpper} (seq #${seq}): EXPIRED (node did not acknowledge within TTL)`;
+  }
+  if (cmdItem.status === 'superseded') {
+    return `${cmdUpper} (seq #${seq}): SUPERSEDED`;
+  }
+  return `${cmdUpper} (seq #${seq}): PENDING`;
+}
+
 async function sendNodeBuzzerCommand(cmd) {
-  const nodeId = window.currentNodeId || (document.getElementById('drawerNodeTitle') ? parseInt(document.getElementById('drawerNodeTitle').getAttribute('data-node-id') || document.getElementById('drawerNodeTitle').textContent.replace(/\D/g, ''), 10) : null);
+  const activeNode = window.selectedNode || (typeof selectedNode !== 'undefined' ? selectedNode : null);
+  const nodeId = (activeNode && activeNode.id) || window.currentNodeId;
   if (!nodeId) {
     alert('No node selected');
     return;
@@ -507,15 +575,19 @@ async function sendNodeBuzzerCommand(cmd) {
     });
 
     if (!res.ok) {
-      const err = await res.json();
+      const err = await res.json().catch(() => ({}));
       alert(`Command error: ${err.detail || 'Failed'}`);
-      if (statusLabel) statusLabel.textContent = 'Command failed';
+      if (statusLabel) statusLabel.textContent = `Command failed: ${err.detail || res.status}`;
       return;
     }
 
     const data = await res.json();
     if (statusLabel) {
-      statusLabel.textContent = `Pending: ${data.cmd.toUpperCase()} (seq #${data.seq})`;
+      statusLabel.textContent = _formatCommandStatusText(data);
+    }
+    const btnResume = document.getElementById('btnResumeNormal');
+    if (btnResume && data.status === 'pending') {
+      btnResume.disabled = true;
     }
   } catch (err) {
     alert(`Network error: ${err.message}`);
@@ -527,15 +599,25 @@ async function refreshCurrentNodeCommands(nodeId) {
   const statusLabel = document.getElementById('drawerBuzzerStatus');
   if (!statusLabel || !nodeId) return;
 
+  const activeNode = window.selectedNode || (typeof selectedNode !== 'undefined' ? selectedNode : null);
+  const isPlacedNode = !activeNode || (activeNode.placed !== false && activeNode.latitude != null && activeNode.longitude != null);
+  const btnResume = document.getElementById('btnResumeNormal');
+
   try {
     const res = await fetch(`/api/nodes/${nodeId}/commands?limit=1`);
     if (res.ok) {
       const data = await res.json();
       if (data.commands && data.commands.length > 0) {
         const last = data.commands[0];
-        statusLabel.textContent = `Last: ${last.cmd.toUpperCase()} (seq #${last.seq}) · ${last.status.toUpperCase()}`;
+        statusLabel.textContent = _formatCommandStatusText(last);
+        if (btnResume) {
+          btnResume.disabled = (!isPlacedNode) || (last.status === 'pending');
+        }
       } else {
-        statusLabel.textContent = 'Last command: None';
+        statusLabel.textContent = 'Status: None';
+        if (btnResume) {
+          btnResume.disabled = !isPlacedNode;
+        }
       }
     }
   } catch (err) {
@@ -548,13 +630,11 @@ document.addEventListener('DOMContentLoaded', () => {
   setTimeout(initIncidents, 1000);
   setInterval(() => {
     const drawer = document.getElementById('inspectorDrawer');
-    if (drawer && drawer.classList.contains('active')) {
-      const titleEl = document.getElementById('drawerNodeTitle');
-      if (titleEl) {
-        const match = titleEl.textContent.match(/\d+/);
-        if (match) {
-          refreshCurrentNodeCommands(parseInt(match[0], 10));
-        }
+    if (drawer && drawer.classList.contains('open')) {
+      const activeNode = window.selectedNode || (typeof selectedNode !== 'undefined' ? selectedNode : null);
+      const nodeId = (activeNode && activeNode.id) || window.currentNodeId;
+      if (nodeId) {
+        refreshCurrentNodeCommands(nodeId);
       }
     }
   }, 3000);

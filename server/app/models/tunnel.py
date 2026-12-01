@@ -26,3 +26,4 @@ class Tunnel(Base):
 
     mine = relationship("Mine", back_populates="tunnels")
     nodes = relationship("Node", back_populates="tunnel")
+    user_associations = relationship("UserTunnel", back_populates="tunnel", cascade="all, delete-orphan")

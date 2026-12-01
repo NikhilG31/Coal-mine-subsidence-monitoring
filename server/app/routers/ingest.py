@@ -20,7 +20,10 @@ from app.security.dependencies import security_logger
 from app.services import clock
 from app.services.gateway_keys import verify_key
 from app.services.ingest_service import SOSHandlingError, process_telemetry_packet
-from app.services.node_command_service import pending_lines_for_gateway
+from app.services.node_command_service import (
+    pending_lines_for_gateway,
+    record_gateway_transport,
+)
 from app.services.packet_codec import parse_gateway_packet
 
 logger = logging.getLogger(__name__)
@@ -103,6 +106,7 @@ def _authenticate_and_ingest(
 
         # 4. Process telemetry and commit
         _, _, gateway_id = process_telemetry_packet(db, packet_data, now)
+        record_gateway_transport(gateway_id, is_https)
 
         # 5. Fetch pending downlink commands for nodes under this gateway
         # When request carried NO X-Gateway-Key (the ALLOW_UNKEYED_INGEST path) always return EMPTY body

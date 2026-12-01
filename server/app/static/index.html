@@ -48,7 +48,9 @@
         <button id="btnReports" class="neo-btn btn-small" style="display:none;" onclick="openReportsModal()">📋 Reports &amp; SOS</button>
         <button id="btnMyHours" class="neo-btn btn-small" style="display:none;" onclick="openMyHoursModal()">⏱️ My Hours</button>
         <button id="btnManageMines" class="neo-btn btn-small" onclick="openMinesModal()">⛏️ Mines &amp; Gateways</button>
+        <button id="btnUsersAdmin" class="neo-btn btn-small" style="display:none;" onclick="openUsersModal()">👥 Users</button>
         <button id="btnAddUser" class="neo-btn btn-small" onclick="openAddUserModal()">+ Add User</button>
+        <button id="btnMyNotifConfig" class="neo-btn btn-small" style="display:none;" onclick="openMyNotifModal()">📲 My Telegram</button>
         <button id="btnNotifConfig" class="neo-btn btn-small" onclick="openNotifModal()">🔔 Alert Channels</button>
         <button id="btnAudioToggle" class="neo-btn btn-small" onclick="toggleAudioChime()">🔊 Sound: ON</button>
         <button id="btnLogout" class="neo-btn btn-small btn-danger" onclick="handleLogout()">Logout</button>
@@ -292,17 +294,36 @@
         <button class="neo-btn btn-small btn-danger" onclick="unplaceCurrentNode()">Remove from Map</button>
       </div>
 
-      <!-- Hardware Buzzer Downlink Controls (Superiors only) -->
+      <!-- Hardware Downlink Controls (Superiors only) -->
       <div id="drawerBuzzerSection" class="metric-card" style="display:none; border-top:2px solid var(--ink); margin-top:10px;">
-        <div class="metric-label">HARDWARE DOWNLINK BUZZER</div>
-        <div style="display:flex; gap:6px; margin:8px 0;">
+        <div class="metric-label">HARDWARE DOWNLINK CONTROLS</div>
+        <div id="drawerReportingMode" style="font-family:var(--mono); font-size:11px; margin:4px 0 6px; color:var(--ink);">
+          Mode: NORMAL (5s) · Last Ack Seq: 0
+        </div>
+        <div id="drawerUnplacedCommandHint" style="display:none; font-size:11px; color:#b45309; background:#fef3c7; border:1px solid #f59e0b; padding:5px 7px; margin-bottom:6px;">
+          Place this node on the map before sending downlink commands.
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; margin:8px 0;">
           <button id="btnBuzzerOn" class="neo-btn btn-small btn-danger" onclick="sendNodeBuzzerCommand('buzzer_on')">🔊 BUZZER ON</button>
           <button id="btnBuzzerOff" class="neo-btn btn-small btn-success" onclick="sendNodeBuzzerCommand('buzzer_off')">OFF</button>
-          <button id="btnBuzzerResume" class="neo-btn btn-small" onclick="sendNodeBuzzerCommand('resume')">RESUME</button>
+          <button id="btnResumeNormal" class="neo-btn btn-small btn-gold" style="display:none;" onclick="sendNodeBuzzerCommand('resume')">⚡ Resume Normal Mode</button>
         </div>
         <div id="drawerBuzzerStatus" style="font-family:var(--mono); font-size:11px; color:var(--ink-2);">
           Status: None
         </div>
+      </div>
+
+      <!-- Server-Side Tilt Baseline Recalibration (Superiors only) -->
+      <div id="drawerRecalibrateSection" class="metric-card" style="display:none; border-top:2px solid var(--ink); margin-top:10px;">
+        <div class="metric-label">TILT BASELINE CALIBRATION</div>
+        <div id="drawerTiltOffset" style="font-family:var(--mono); font-size:11px; color:var(--ink-2); margin:6px 0;">
+          Baseline Offset: X +0.000° · Y +0.000°
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button id="btnRecalibrateNode" class="neo-btn btn-small btn-gold" onclick="recalibrateCurrentNode()">🎯 Recalibrate Tilt Baseline</button>
+          <button id="btnResetTiltBaseline" class="neo-btn btn-small" onclick="resetNodeTiltBaseline()">↺ Reset to (0, 0)</button>
+        </div>
+        <div id="drawerRecalibrateMsg" style="font-size:11px; margin-top:6px; color:var(--ink-2);"></div>
       </div>
 
     </div>
@@ -404,10 +425,34 @@
             <label for="newPassword">Initial Password</label>
             <input type="password" id="newPassword" class="form-input" required minlength="10" placeholder="Minimum 10 characters">
           </div>
+          <div class="form-group">
+            <label>Permitted Mines</label>
+            <div id="newUserMinesList" style="display:flex; flex-direction:column; gap:6px; padding:8px; border:2px solid var(--ink); background:var(--paper); max-height:140px; overflow-y:auto;">
+              <div style="font-size:11px; color:var(--ink-3);">Loading mines...</div>
+            </div>
+          </div>
           <button type="submit" class="neo-btn btn-submit btn-primary" style="width:100%;">
             Create User Account
           </button>
         </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Company Users & Assignments (Manager Only) -->
+  <div id="usersModal" class="modal-overlay">
+    <div class="modal-window" style="max-width:920px; width:95%;">
+      <div class="modal-header">
+        <h3>👥 COMPANY USERS &amp; ACCESS ASSIGNMENTS</h3>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button class="neo-btn btn-small btn-primary" onclick="openAddUserModal()">+ Add User</button>
+          <button class="neo-btn btn-small" onclick="closeUsersModal()">✖</button>
+        </div>
+      </div>
+      <div class="modal-body" style="max-height:80vh; overflow-y:auto;">
+        <div id="usersListContainer" style="display:flex; flex-direction:column; gap:12px;">
+          <div style="font-family:var(--mono); font-size:12px; color:var(--ink-3);">Loading company users...</div>
+        </div>
       </div>
     </div>
   </div>
@@ -522,6 +567,51 @@
         <div id="notifLogTableContainer" class="table-responsive" style="max-height:280px; overflow-y:auto;">
           <div style="font-size:12px; color:var(--ink-3);">Loading delivery log...</div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: My Telegram Notification Settings (All Roles, Per-User) -->
+  <div id="myNotifModal" class="modal-overlay">
+    <div class="modal-window" style="max-width:560px; width:95%;">
+      <div class="modal-header">
+        <h3>📲 MY TELEGRAM NOTIFICATION SETTINGS</h3>
+        <button class="neo-btn btn-small" onclick="closeMyNotifModal()">✖</button>
+      </div>
+      <div class="modal-body">
+        <p style="font-size:12px; color:var(--ink-3); margin-bottom:12px;">
+          Configure your personal Telegram bot token and chat ID to receive hazard and SOS alerts directly.
+          Your bot token is encrypted at rest and never returned in full.
+        </p>
+
+        <div id="myTelegramStatusBanner" class="zine-box" style="padding:8px 10px; margin-bottom:12px; background:var(--paper); font-size:12px;">
+          Status: <strong>Loading...</strong>
+        </div>
+
+        <form id="myTelegramForm" onsubmit="handleSaveMyTelegram(event)">
+          <div class="form-group">
+            <label for="myTgBotToken">Telegram Bot Token (from @BotFather)</label>
+            <input type="password" id="myTgBotToken" class="form-input" autocomplete="off" placeholder="123456789:ABCdef... (leave blank to keep existing)">
+          </div>
+
+          <div class="form-group">
+            <label for="myTgChatId">Telegram Chat ID</label>
+            <input type="text" id="myTgChatId" class="form-input" placeholder="e.g. 987654321 or -100123456789">
+          </div>
+
+          <div class="form-group" style="display:flex; align-items:center; gap:8px;">
+            <input type="checkbox" id="myTgEnabled" checked>
+            <label for="myTgEnabled" style="margin:0; cursor:pointer;">Enable personal Telegram notifications</label>
+          </div>
+
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:14px;">
+            <button type="submit" class="neo-btn btn-submit btn-primary">💾 Save</button>
+            <button type="button" class="neo-btn btn-gold" onclick="handleTestMyTelegram()">🚀 Send Test Message</button>
+            <button type="button" class="neo-btn btn-danger" onclick="handleClearMyTelegram()">🗑️ Clear</button>
+          </div>
+        </form>
+
+        <div id="myTgTestResult" style="display:none; margin-top:12px; padding:8px 10px; border:2px solid var(--ink); font-size:12px;"></div>
       </div>
     </div>
   </div>

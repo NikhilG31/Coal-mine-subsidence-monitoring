@@ -44,8 +44,12 @@ def serialize_node(
     batt_pct = float(node.battery_pct) if node.battery_pct is not None else 100.0
 
     if latest_reading:
-        tx = round(float(latest_reading.tilt_x), 3)
-        ty = round(float(latest_reading.tilt_y), 3)
+        is_recalibrated_latest = (
+            node.recalibrated_reading_id is not None
+            and latest_reading.id <= node.recalibrated_reading_id
+        )
+        tx = 0.0 if is_recalibrated_latest else round(float(latest_reading.tilt_x), 3)
+        ty = 0.0 if is_recalibrated_latest else round(float(latest_reading.tilt_y), 3)
         vm = round(float(latest_reading.vib_rms), 4)
         vd = bool(latest_reading.shock)
         bv = round(float(latest_reading.batt_v), 3)
@@ -92,6 +96,12 @@ def serialize_node(
         "latitude": node.lat,
         "longitude": node.lon,
         "location_name": loc_name,
+        "fast_mode": bool(node.fast_mode),
+        "buzzer_on": bool(node.buzzer_on),
+        "last_cmd_seq": int(node.last_cmd_seq or 0),
+        "tilt_x_offset": round(float(node.tilt_x_offset or 0.0), 3),
+        "tilt_y_offset": round(float(node.tilt_y_offset or 0.0), 3),
+        "recalibrated_at": node.recalibrated_at,
     }
 
 

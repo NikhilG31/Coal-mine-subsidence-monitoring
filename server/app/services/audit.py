@@ -33,7 +33,19 @@ def record_audit(
 
     # Sanitize detail payload: strip any accidental secret fields
     clean_detail = dict(detail or {})
-    for forbidden_key in ("password", "api_key", "password_hash", "api_key_hash", "token", "new_password"):
+    for forbidden_key in (
+        "password",
+        "api_key",
+        "password_hash",
+        "api_key_hash",
+        "token",
+        "new_password",
+        "bot_token",
+        "telegram_bot_token",
+        "telegram_bot_token_enc",
+        "secret",
+        "encryption_key",
+    ):
         clean_detail.pop(forbidden_key, None)
 
     audit_entry = AuditLog(

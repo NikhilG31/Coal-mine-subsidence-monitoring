@@ -3,6 +3,7 @@
 Owns WorkerNodeView and SuperiorNodeView response models preventing field leakage.
 Must NOT execute database queries or perform session transactions.
 """
+import datetime
 from typing import List, Optional, Union
 from pydantic import BaseModel, ConfigDict
 
@@ -53,6 +54,23 @@ class SuperiorNodeView(BaseModel):
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     location_name: str
+    fast_mode: bool = False
+    buzzer_on: bool = False
+    last_cmd_seq: int = 0
+    tilt_x_offset: float = 0.0
+    tilt_y_offset: float = 0.0
+    recalibrated_at: Optional[datetime.datetime] = None
+
+
+class RecalibrateNodeResponse(BaseModel):
+    """Response after updating or resetting a node's server-side tilt baseline."""
+    model_config = ConfigDict(extra="forbid")
+
+    node_id: int
+    tilt_x_offset: float
+    tilt_y_offset: float
+    status: str
+    recalibrated_at: Optional[datetime.datetime] = None
 
 
 class NodesResponse(BaseModel):

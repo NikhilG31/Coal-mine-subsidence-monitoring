@@ -17,6 +17,8 @@ def build_message(
     tunnel_name: Optional[str] = None,
     node_label: Optional[str] = None,
     level: Optional[Union[int, str]] = None,
+    prev_level: Optional[int] = None,
+    event_subtype: Optional[str] = None,
     counts: Optional[Dict[str, int]] = None,
     now: Optional[datetime.datetime] = None,
     link: Optional[str] = None,
@@ -62,6 +64,22 @@ def build_message(
             f"[OFFLINE ALERT] Mine: {mine_name} | Device: {dev} offline | "
             f"Time: {time_str}{link_suffix}"
         )
+    elif event == "hazard_event":
+        loc = f"{tunnel_name} / {node_label}" if (tunnel_name and node_label) else (tunnel_name or node_label or "Unplaced node")
+        level_names = {0: "NORMAL", 1: "WATCH", 2: "WARNING", 3: "CRITICAL"}
+        if event_subtype == "sos":
+            msg = (
+                f"[EMERGENCY: DEVICE SOS] Mine: {mine_name} | Location: {loc} | "
+                f"Time: {time_str}{link_suffix}"
+            )
+        else:
+            prev_lbl = level_names.get(prev_level, str(prev_level)) if prev_level is not None else "?"
+            new_int = level if isinstance(level, int) else None
+            new_lbl = level_names.get(new_int, f"Level {level}") if new_int is not None else f"Level {level}"
+            msg = (
+                f"[HAZARD ESCALATION] Mine: {mine_name} | Location: {loc} | "
+                f"{prev_lbl} -> {new_lbl} | Time: {time_str}{link_suffix}"
+            )
     elif event == "test":
         msg = (
             f"[TEST NOTIFICATION] Mine: {mine_name} | "

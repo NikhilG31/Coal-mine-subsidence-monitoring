@@ -180,6 +180,7 @@ def create_worker_report(
             ref_id=report.id,
             message_args={
                 "mine_name": mine_name,
+                "tunnel_id": resolved_tunnel.id if resolved_tunnel else None,
                 "tunnel_name": resolved_tunnel.name if resolved_tunnel else None,
                 "node_label": None,
                 "incident_id": None,

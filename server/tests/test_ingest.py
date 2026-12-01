@@ -187,3 +187,96 @@ def test_deduplication_and_post_reboot_handling(client, db):
     )
     assert r3.status_code == 200
     assert db.query(Reading).filter(Reading.node_id == node.id).count() == 2
+
+
+def test_counter_reset_to_zero_stores_subsequent_readings(client, db, freeze_clock):
+    """Calibration counter reset (100..102 -> 0, 1, 2) stores all readings without dropping or breaking history."""
+    from app.models.user import User, UserMine
+    from app.security.passwords import hash_password
+    from app.security.roles import ROLE_MANAGER
+    from app.security.tokens import COOKIE_NAME, create_session_token
+
+    gw, key = setup_gateway(db)
+    mgr = User(
+        company_id=gw.mine.company_id,
+        username="cnt_mgr",
+        password_hash=hash_password("Pass@2026!"),
+        full_name="Counter Manager",
+        role=ROLE_MANAGER,
+        active=True,
+    )
+    db.add(mgr)
+    db.flush()
+    db.add(UserMine(user_id=mgr.id, mine_id=gw.mine_id))
+    db.commit()
+
+    t0 = datetime.datetime(2030, 9, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    headers = {"Content-Type": "application/octet-stream", "X-Gateway-Key": key}
+
+    # Pre-calibration high counters (100, 101, 102)
+    for idx, cnt in enumerate((100, 101, 102)):
+        freeze_clock(t0 + datetime.timedelta(seconds=idx * 5))
+        pkt = pack_gateway_packet(gw.mac, 7, cnt, 0.2, 0.1, 0.02, False, 4.0, 90.0)
+        assert client.post("/api/ingest", content=pkt, headers=headers).status_code == 200
+
+    # Calibration reset occurs (>8s hold+calibration, or immediate when 0 wasn't sent in last 4s) -> 0, 1, 2
+    t_reset = t0 + datetime.timedelta(seconds=18)
+    for idx, cnt in enumerate((0, 1, 2)):
+        freeze_clock(t_reset + datetime.timedelta(seconds=idx * 5))
+        pkt = pack_gateway_packet(gw.mac, 7, cnt, 0.01, 0.01, 0.01, False, 4.0, 90.0)
+        assert client.post("/api/ingest", content=pkt, headers=headers).status_code == 200
+
+    node = db.query(Node).filter(Node.gateway_id == gw.id, Node.node_no == 7).first()
+    readings = db.query(Reading).filter(Reading.node_id == node.id).order_by(Reading.id.asc()).all()
+    assert [r.counter for r in readings] == [100, 101, 102, 0, 1, 2]
+
+    # Even a second calibration reset >= 5s later (same counters 0, 1 again >4s after previous 0, 1) stores cleanly
+    t_reset2 = t_reset + datetime.timedelta(seconds=20)
+    for idx, cnt in enumerate((0, 1)):
+        freeze_clock(t_reset2 + datetime.timedelta(seconds=idx * 5))
+        pkt = pack_gateway_packet(gw.mac, 7, cnt, 0.0, 0.0, 0.01, False, 4.0, 90.0)
+        assert client.post("/api/ingest", content=pkt, headers=headers).status_code == 200
+
+    readings2 = db.query(Reading).filter(Reading.node_id == node.id).order_by(Reading.id.asc()).all()
+    assert [r.counter for r in readings2] == [100, 101, 102, 0, 1, 2, 0, 1]
+
+    # History endpoint returns all 8 points in chronological order without gap errors
+    client.cookies.set(COOKIE_NAME, create_session_token(mgr.id))
+    r_hist = client.get(f"/api/history?gateway={gw.mac}&node_id=7&limit=20")
+    assert r_hist.status_code == 200
+    assert [pt["counter"] for pt in r_hist.json()["readings"]] == [100, 101, 102, 0, 1, 2, 0, 1]
+
+
+def test_simulator_reset_counter():
+    """Simulator.reset_counter() sets next counter step to 0 and continues 1, 2..."""
+    from unittest.mock import patch
+    from app.dev.simulator import Simulator
+
+    sim = Simulator(gateway_key="test_key_valid_length_1234567890")
+    sent_counters = []
+
+    class _DummyResp:
+        status = 200
+        def read(self):
+            return b""
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+
+    def _fake_urlopen(req, timeout=2.0):
+        from app.services.packet_codec import parse_gateway_packet
+        parsed = parse_gateway_packet(req.data)
+        if parsed["node_id"] == 1 and parsed["gateway_mac"] == "A4:C1:38:90:12:01":
+            sent_counters.append(parsed["counter"])
+        return _DummyResp()
+
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        sim.step()
+        sim.step()
+        sim.reset_counter()
+        sim.step()
+        sim.step()
+
+    assert sent_counters == [101, 102, 0, 1]
+

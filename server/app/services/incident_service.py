@@ -86,6 +86,7 @@ def open_incident(
     siren: bool,
     source: str = "manual",
     now: Optional[datetime.datetime] = None,
+    include_telegram: bool = True,
 ) -> Incident:
     """Opens a new emergency or manual evacuation incident and snapshots inside roster."""
     if now is None:
@@ -177,12 +178,14 @@ def open_incident(
         ref_id=incident.id,
         message_args={
             "mine_name": mine.name,
+            "tunnel_id": tunnel_id,
             "tunnel_name": target_tunnel.name if target_tunnel else None,
             "level": level,
             "counts": {"roster_size": len(worker_ids)},
             "incident_id": incident.id,
         },
         now=now,
+        include_telegram=include_telegram,
     )
 
     return incident
@@ -194,6 +197,7 @@ def auto_open_for_critical(
     reading: Reading,
     prev_level: int,
     now: Optional[datetime.datetime] = None,
+    include_telegram: bool = True,
 ) -> Optional[Incident]:
     """Idempotently opens an auto incident when a placed node reaches CRITICAL (level 3).
 
@@ -236,6 +240,7 @@ def auto_open_for_critical(
                 siren=AUTO_INCIDENT_SIREN,
                 source="auto",
                 now=now,
+                include_telegram=include_telegram,
             )
             return inc
     except IntegrityError:

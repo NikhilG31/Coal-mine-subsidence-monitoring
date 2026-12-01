@@ -9,15 +9,22 @@ from typing import Any, Dict, Tuple
 from sqlalchemy.orm import Session
 
 from app.models.gateway import Gateway
+from app.models.mine import Mine
 from app.models.node import Node
 from app.models.reading import Reading
 from app.services.hazard_classifier import (
     LEVEL_INT_TO_STR,
     classify_hazard,
 )
+from app.services.hazard_event_service import (
+    record_hazard_transition,
+    record_sos_hazard_event,
+)
 from app.services.incident_service import auto_open_for_critical
 from app.services.node_command_service import mark_acked
+from app.services.notification_service import enqueue_for_hazard_event
 from app.services.sos_service import handle_device_sos
+from app.watchdog_runner import runner as watchdog_runner
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +91,10 @@ def process_telemetry_packet(
         db.add(node)
         db.flush()
 
+    # Apply per-node server-side tilt baseline calibration offsets
+    tilt_x = float(tilt_x) - float(node.tilt_x_offset or 0.0)
+    tilt_y = float(tilt_y) - float(node.tilt_y_offset or 0.0)
+
     # 3. Independent server-side hazard classification
     computed_level = classify_hazard(tilt_x, tilt_y, vib_rms)
     status_str = LEVEL_INT_TO_STR[computed_level]
@@ -105,7 +116,7 @@ def process_telemetry_packet(
     prev_reading = (
         db.query(Reading)
         .filter(Reading.node_id == node.id)
-        .order_by(Reading.ts.desc())
+        .order_by(Reading.ts.desc(), Reading.id.desc())
         .first()
     )
     prev_level = prev_reading.level if prev_reading else 0
@@ -150,16 +161,91 @@ def process_telemetry_packet(
         db.flush()
 
         # Step 7: Auto-open critical incident on transition to level 3 (CRITICAL)
-        auto_open_for_critical(db, node, reading, prev_level=prev_level, now=reception_time)
+        auto_open_for_critical(
+            db,
+            node,
+            reading,
+            prev_level=prev_level,
+            now=reception_time,
+            include_telegram=False,
+        )
+
+        # Item 5 + Item 1: Persist hazard transition event & enqueue escalation alerts in same tx
+        should_wake = False
+        if computed_level != prev_level:
+            hazard_evt = record_hazard_transition(
+                db=db,
+                node=node,
+                gateway=gateway,
+                prev_level=prev_level,
+                new_level=computed_level,
+                tilt_x=tilt_x,
+                tilt_y=tilt_y,
+                vib_rms=vib_rms,
+                shock=shock,
+                now=reception_time,
+            )
+            if hazard_evt and hazard_evt.event_type == "escalation":
+                mine_name = (
+                    gateway.mine.name
+                    if gateway.mine
+                    else (db.query(Mine.name).filter(Mine.id == gateway.mine_id).scalar() or f"Mine {gateway.mine_id}")
+                )
+                tunnel_name = node.tunnel.name if node.tunnel else None
+                enq_ids = enqueue_for_hazard_event(
+                    db=db,
+                    hazard_event=hazard_evt,
+                    mine_name=mine_name,
+                    tunnel_name=tunnel_name,
+                    gateway_name=gateway.name,
+                    node_no=node.node_no,
+                    now=reception_time,
+                )
+                should_wake = bool(enq_ids)
+
         db.commit()
+        if should_wake:
+            watchdog_runner.wake_notifications()
         action_summary = "reading_inserted"
 
     # 7. Step 8: Device SOS handling (runs even for duplicate packets)
     sos_active = bool(packet_data.get("sos_active", False))
     if sos_active:
         try:
-            handle_device_sos(db, node, gateway, now=reception_time)
+            handle_device_sos(db, node, gateway, now=reception_time, include_telegram=False)
+            sos_evt, sos_is_new = record_sos_hazard_event(
+                db=db,
+                node=node,
+                gateway=gateway,
+                prev_level=prev_level,
+                new_level=max(computed_level, 3),
+                tilt_x=tilt_x,
+                tilt_y=tilt_y,
+                vib_rms=vib_rms,
+                shock=shock,
+                now=reception_time,
+            )
+            sos_wake = False
+            if sos_is_new and sos_evt:
+                mine_name = (
+                    gateway.mine.name
+                    if gateway.mine
+                    else (db.query(Mine.name).filter(Mine.id == gateway.mine_id).scalar() or f"Mine {gateway.mine_id}")
+                )
+                tunnel_name = node.tunnel.name if node.tunnel else None
+                sos_enq_ids = enqueue_for_hazard_event(
+                    db=db,
+                    hazard_event=sos_evt,
+                    mine_name=mine_name,
+                    tunnel_name=tunnel_name,
+                    gateway_name=gateway.name,
+                    node_no=node.node_no,
+                    now=reception_time,
+                )
+                sos_wake = bool(sos_enq_ids)
             db.commit()
+            if sos_wake:
+                watchdog_runner.wake_notifications()
         except Exception as exc:
             db.rollback()
             logger.exception("SOS handling failed for node %d: %s", node.id, exc)

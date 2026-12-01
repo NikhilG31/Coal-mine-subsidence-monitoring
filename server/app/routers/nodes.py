@@ -12,14 +12,25 @@ from app.database import get_db
 from app.models.gateway import Gateway
 from app.models.node import Node
 from app.models.user import User
-from app.schemas.nodes import NodesResponse, SuperiorNodeView, WorkerNodeView
+from app.schemas.nodes import (
+    NodesResponse,
+    RecalibrateNodeResponse,
+    SuperiorNodeView,
+    WorkerNodeView,
+)
 from app.security.dependencies import (
     get_allowed_mine_ids,
     get_current_user,
     get_visible_tunnel_ids,
+    require_role,
 )
-from app.security.roles import WORKER_ROLES
+from app.security.roles import SUPERIOR_ROLES, WORKER_ROLES
 from app.services.latest_readings import get_latest_readings
+from app.services.node_recalibration_service import (
+    RecalibrationError,
+    recalibrate_node_baseline,
+    reset_node_baseline,
+)
 from app.services.node_serializer import (
     serialize_node,
     serialize_worker_node,
@@ -91,3 +102,60 @@ def api_nodes(
             nodes_list.append(SuperiorNodeView.model_validate(data))
 
     return {"now": now_ts, "nodes": nodes_list}
+
+
+def _build_recalibrate_response(node: Node) -> RecalibrateNodeResponse:
+    """Formats a Node into the standard tilt baseline calibration response."""
+    return RecalibrateNodeResponse(
+        node_id=node.id,
+        tilt_x_offset=round(float(node.tilt_x_offset or 0.0), 4),
+        tilt_y_offset=round(float(node.tilt_y_offset or 0.0), 4),
+        status=node.status,
+        recalibrated_at=node.recalibrated_at,
+    )
+
+
+@router.post("/api/nodes/{node_id}/recalibrate", response_model=RecalibrateNodeResponse)
+def api_recalibrate_node(
+    node_id: int,
+    user: User = Depends(require_role(*SUPERIOR_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Zeroes the server-side tilt baseline for a node from its latest reading (Superiors only)."""
+    allowed_mines = get_allowed_mine_ids(db, user)
+    try:
+        node = recalibrate_node_baseline(
+            db=db,
+            node_id=node_id,
+            actor=user,
+            allowed_mines=allowed_mines,
+        )
+    except RecalibrationError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    db.commit()
+    return _build_recalibrate_response(node)
+
+
+@router.delete("/api/nodes/{node_id}/recalibrate", response_model=RecalibrateNodeResponse)
+def api_reset_recalibrate_node(
+    node_id: int,
+    user: User = Depends(require_role(*SUPERIOR_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Resets a node's server-side tilt baseline offsets back to (0, 0) (Superiors only)."""
+    allowed_mines = get_allowed_mine_ids(db, user)
+    try:
+        node = reset_node_baseline(
+            db=db,
+            node_id=node_id,
+            actor=user,
+            allowed_mines=allowed_mines,
+        )
+    except RecalibrationError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    db.commit()
+    return _build_recalibrate_response(node)

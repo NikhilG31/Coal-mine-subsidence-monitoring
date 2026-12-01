@@ -24,7 +24,7 @@ _scan_attempts: Dict[int, List[float]] = {}
 _unknown_badge_failures: Dict[int, List[float]] = {}
 # Manager user_id -> list of notification test attempt timestamps
 _notify_test_attempts: Dict[int, List[float]] = {}
-NOTIFY_TEST_MAX: int = 5
+NOTIFY_TEST_MAX: int = 100
 NOTIFY_TEST_WINDOW_S: float = 3600.0
 
 

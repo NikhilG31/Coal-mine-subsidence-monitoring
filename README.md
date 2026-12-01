@@ -87,9 +87,9 @@ coal-mine-subsidence-monitoring/
 │       └── README.md                             # Notice: unused SQLite files, kept for reference only
 ├── docs/                                         # Project architecture specifications
 │   └── design-document-v2.pdf                    # Design Document (v2) system specification
-├── firmware/                                     # ESP32 C firmware (unmodified wire formats)
-│   ├── gateway/                                  # ESP-NOW to HTTP client bridge (Receiver_main.c)
-│   └── sensor_node/                              # MPU-6050, SW160, SOS button node (Sender_main.c)
+├── firmware/                                     # ESP32 C firmware (frozen 37/38-byte wire formats)
+│   ├── gateway/                                  # ESP-NOW to HTTP/HTTPS bridge + NVS console (Receiver_main.c, gateway_config.c)
+│   └── sensor_node/                              # MPU-6050, SW160, SOS hold, buzzer, TWDT node (Sender_main.c)
 ├── server/                                       # FastAPI backend server package
 │   ├── alembic.ini                               # Alembic migration configuration
 │   ├── requirements.txt                          # Production runtime dependencies (psycopg v3, PyJWT, openpyxl, FastAPI)
@@ -1046,13 +1046,19 @@ Radio command sent by gateway over ESP-NOW:
    - The modal displays the plaintext API key **once** with `Cache-Control: no-store` headers.
    - Click **📋 Copy to Clipboard** and verify you have recorded it.
 3. **Configure Gateway Hardware / Simulator**:
-   - In ESP32 gateway C firmware (`firmware/gateway/Receiver_main.c` or build config), set header `X-Gateway-Key: <key>`.
+   - Flash `firmware/gateway` (`idf.py -C firmware/gateway build flash monitor`) and provision credentials into NVS over the USB serial console (`gw> ` prompt, keeping secrets out of source):
+     - `set-wifi <ssid> [password]`
+     - `set-server <https://your-host/api/ingest>` (or `http://...` for local LAN dev)
+     - `set-key <gwk_...>` (sends `X-Gateway-Key`)
+     - `show-config` (verifies MAC and masked key) followed by `reboot`
+   - Compile-time fallback defaults can also be set via `idf.py -C firmware/gateway menuconfig` under **Mine Subsidence Gateway Configuration**.
    - For local development simulation, set `DEMO_GATEWAY_KEY=<key>` in `.env` or use `seed_demo_data`.
 4. **Key Rotation**:
    - If a key is compromised, Manager clicks **Rotate Key** on the gateway.
    - The server immediately invalidates previous keys and generates a new one shown once. Old keys are rejected with HTTP 401.
-5. **Security Notice (Plain HTTP Prototype)**:
-   - In this college engineering prototype, telemetry travels over plain HTTP. Keys and passwords are cryptographically hashed in database storage and scrubbed from application logs, but are not encrypted over the local LAN/wire. Production deployment requires HTTPS reverse proxy termination (see HTTPS backlog item).
+   - Update the gateway's NVS key via `set-key <new_key>` and `reboot`.
+5. **Security Notice (HTTPS & Local Dev)**:
+   - The gateway supports HTTPS with the ESP-IDF common CA certificate bundle (`CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN`) when `server_url` starts with `https://`. Plain HTTP remains supported for local LAN prototype testing (note `COMMANDS_REQUIRE_HTTPS=true` on the server withholds downlink commands over plaintext HTTP).
 
 ---
 
@@ -1099,19 +1105,20 @@ Radio command sent by gateway over ESP-NOW:
 9. **No Gateway Heartbeat in Frozen Firmware**:
    Because gateway firmware packets without nodes are not implemented in the frozen firmware struct, a gateway's `last_seen_at` reflects the arrival of its latest forwarded node packet. On quiet tunnels with no active placed nodes transmitting, a gateway could be marked offline unless periodic node transmissions occur or firmware sends status packets.
 
-### 11.1. Firmware TODO (Owner)
-The following firmware features from Steps 4, 7, and 8 require modifying hardware logic, packet types, or fields, which are frozen by design in this repository:
-- **Node Heartbeat Timing**: Keep node transmission interval <= 10s (or <= 30s) so the offline threshold has at least 3 missed packets margin.
-- **Gateway Heartbeats**: ESP32 gateway must transmit a periodic keepalive status packet over HTTP even when no child nodes are transmitting, preventing false gateway-offline timeouts on idle tunnels.
-- **ESP Task Watchdog & Sensor-Fault Flag**: Requires additional bit flags in the node telemetry packet payload.
-- **X-Gateway-Key Header**: Ensure physical ESP32 gateway firmware transmits the secret provisioned `X-Gateway-Key` HTTP header with all payload ingest requests.
-- **Node Physical SOS Button**: Hardware should require a 2s press-and-hold to prevent accidental trigger shock false alarms.
-- **Transmission Bursts**: Node should transmit a burst of 3 packets 100ms apart upon SOS button trigger, and continue transmitting telemetry with `sos_active=1` bit set until hardware reset or timeout.
-- **Gateway Retry Contract**: On HTTP 503 responses to SOS packets (`{"detail": "SOS handling failed"}`), gateway should retry posting the SOS packet after the specified `Retry-After` interval (2s) without dropping sensor readings.
-- **Downlink Buzzer Command Dispatch**: Gateway firmware must parse HTTP 200 plain-text response bodies (`CMD,node_no,ACTION,seq\n`) and forward 10-byte binary command packets over ESP-NOW to target nodes.
-- **Command Echo Acknowledgment**: Sensor nodes must update internal state upon receiving downlink radio commands and echo the received command `seq` in subsequent 38-byte telemetry packets via the `last_cmd_seq` field.
-- **Acoustic Buzzer Safety Silence Timer**: Hardware sensor nodes should implement an onboard auto-silence timer (60-120s) so unacked or abandoned buzzer alarms do not sound indefinitely during radio link interruptions.
-- **SOS_ACK Out of Scope**: Downlink radio acknowledgment (`SOS_ACK`) back to the node is out of scope (requires firmware modification and new radio packet definitions).
+### 11.1. Firmware Status and Remaining Wire-Format TODO
+Implemented in `firmware/gateway` and `firmware/sensor_node` while preserving the frozen 37-byte / 38-byte wire formats:
+- **NVS + Kconfig Provisioning & `X-Gateway-Key` / HTTPS**: Gateway stores Wi-Fi credentials, ingest URL, `X-Gateway-Key`, channel, and `reg-lock` in NVS via USB serial console (`set-wifi`, `set-server`, `set-key`, `set-channel`, `reg-lock`, `show-config`, `reboot`), with Kconfig fallbacks and HTTPS TLS certificate bundle support.
+- **Dedicated SOS Queue & HTTP 503 Retry Contract**: Gateway isolates SOS packets on a priority queue ahead of normal telemetry, honors `Retry-After` on HTTP 503 responses, and buffers normal telemetry in an in-RAM store-and-forward ring buffer (`CONFIG_GATEWAY_RING_BUF_CAP`) when Wi-Fi or the server is unreachable.
+- **Local Emergency Buzzer Safeguard**: Gateway sends `CMD_BUZZER_ON` (`seq = 0`, cooldown-limited) locally on `sos_active` or `danger_level >= 3` without colliding with server command sequences `1..65535`.
+- **Node Button Holds & ACK-Confirmed SOS Resend**: Sensor node requires a continuous 2 s hold on GPIO 19 (`CONFIG_NODE_SOS_HOLD_MS`) before triggering SOS and retries ESP-NOW send until the TX callback reports `ESP_NOW_SEND_SUCCESS` (plus backup latch on regular packets); recalibration on GPIO 18 requires a 3 s hold (`CONFIG_NODE_RECAL_HOLD_MS`).
+- **MPU-6050 Fault Resilience & Task Watchdog (TWDT)**: Sensor node retries MPU-6050 init on boot, continues transmitting status/SOS packets if the sensor fails or disconnects, and both gateway and sensor node subscribe tasks to the 15 s panic-enabled ESP Task Watchdog (`esp_task_wdt`).
+- **Downlink Buzzer Commands & Safety Timer**: Already implemented on both gateway (`CMD,<node_no>,<ACTION>,<seq>`) and sensor node (`last_cmd_seq` echo and 60 s auto-off safety timer).
+
+Remaining items that require changing the frozen 37/38-byte wire format or adding new server endpoints:
+- **Gateway Idle Heartbeats**: Transmit periodic gateway keepalive status even when no child nodes are transmitting (requires a separate heartbeat route or changing the 38-byte `/api/ingest` packet).
+- **Packet Additions (`boot_id`, `sensor_fault`, `cal_counter`, Node MAC, SNTP Gateway Timestamp)**: Requires expanding the 37-byte/38-byte structs and updating `packet_codec.py`.
+- **Real Battery ADC Readings**: Requires hardware voltage divider GPIO mapping (currently keeps `3.85 V` / `82%` placeholders).
+- **`SOS_ACK` Downlink Command**: Out of scope until radio command definitions are extended.
 
 ### 11.2. Device SOS Path, Privacy, and Ingest Retries (Step 8)
 - **End-to-End Device SOS Path**:

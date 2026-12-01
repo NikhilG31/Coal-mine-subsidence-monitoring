@@ -3,7 +3,7 @@
 Owns the nodes table schema, hardware identifier uniqueness, and surface/underground placement.
 Must NOT serialize JSON responses, validate HTTP inputs, or execute command dispatches.
 """
-from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Integer, SmallInteger, String, UniqueConstraint, false, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Integer, SmallInteger, String, UniqueConstraint, false, text
 from sqlalchemy.orm import relationship
 
 from app.database import Base
@@ -28,6 +28,10 @@ class Node(Base):
     buzzer_on = Column(Boolean, nullable=False, default=False, server_default=false())
     last_cmd_seq = Column(Integer, nullable=False, default=0, server_default=text("0"))
     last_seen_at = Column(DateTime(timezone=True), nullable=True)
+    tilt_x_offset = Column(Float, nullable=False, default=0.0, server_default=text("0"))
+    tilt_y_offset = Column(Float, nullable=False, default=0.0, server_default=text("0"))
+    recalibrated_at = Column(DateTime(timezone=True), nullable=True)
+    recalibrated_reading_id = Column(BigInteger, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("gateway_id", "node_no", name="uq_nodes_gateway_node_no"),

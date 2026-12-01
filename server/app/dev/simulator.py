@@ -129,6 +129,11 @@ class Simulator:
                 sys.exit(1)
         self.counters: Dict[str, int] = {}
         self.hazard_overrides: Dict[str, str] = {}
+        self.fast_modes: Dict[str, bool] = {}
+        self.resume_levels: Dict[str, int] = {}
+        self.danger_levels: Dict[str, int] = {}
+        self.buzzer_states: Dict[str, bool] = {}
+        self.last_cmd_seqs: Dict[str, int] = {}
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
 
@@ -158,6 +163,62 @@ class Simulator:
     def trigger_hazard(self, gateway_mac: str, node_id: int, level: str) -> None:
         key = f"{norm_mac(gateway_mac)}:{int(node_id)}"
         self.hazard_overrides[key] = str(level).lower()
+
+    def reset_counter(self, gateway_mac: Optional[str] = None, node_id: Optional[int] = None) -> None:
+        """Resets simulated node packet counter(s) so the next step starts at 0."""
+        for gw in DEMO_GATEWAYS:
+            gw_mac = norm_mac(gw["mac"])
+            if gateway_mac and norm_mac(gateway_mac) != gw_mac:
+                continue
+            for node in gw["nodes"]:
+                nid = int(node["id"])
+                if node_id is not None and int(node_id) != nid:
+                    continue
+                self.counters[f"{gw_mac}:{nid}"] = -1
+
+    def _apply_server_commands(self, gw_mac: str, body_text: str) -> None:
+        """Parses newline-delimited CMD,<node_no|ALL>,<ACTION>,<seq> lines from /api/ingest."""
+        if not body_text or not body_text.strip():
+            return
+        gw_obj = next((g for g in DEMO_GATEWAYS if norm_mac(g["mac"]) == gw_mac), None)
+        if not gw_obj:
+            return
+
+        for raw_line in body_text.splitlines():
+            line = raw_line.strip()
+            if not line.startswith("CMD,"):
+                continue
+            parts = line.split(",")
+            if len(parts) != 4:
+                continue
+            target_str, action, seq_str = parts[1].strip(), parts[2].strip().upper(), parts[3].strip()
+            try:
+                seq = int(seq_str)
+            except ValueError:
+                continue
+            if seq <= 0 or seq > 65535:
+                continue
+
+            target_nodes = (
+                gw_obj["nodes"]
+                if target_str.upper() == "ALL"
+                else [n for n in gw_obj["nodes"] if str(int(n["id"])) == target_str]
+            )
+            for n in target_nodes:
+                k = f"{gw_mac}:{int(n['id'])}"
+                if self.last_cmd_seqs.get(k, 0) == seq:
+                    continue
+                if action == "RESUME":
+                    self.fast_modes[k] = False
+                    self.resume_levels[k] = self.danger_levels.get(k, 0)
+                    print(f"[simulator] CMD RESUME applied on {k} (seq={seq})")
+                elif action == "BUZZER_ON":
+                    self.buzzer_states[k] = True
+                elif action == "BUZZER_OFF":
+                    self.buzzer_states[k] = False
+                else:
+                    continue
+                self.last_cmd_seqs[k] = seq
 
     def step(self) -> int:
         """Executes one simulation step across all nodes and sends packets."""
@@ -199,6 +260,16 @@ class Simulator:
                     shock = bool(node.get("vib_shock", False))
 
                 danger_level = classify_hazard(tx, ty, vm)
+                self.danger_levels[key] = danger_level
+                resume_lvl = self.resume_levels.get(key, 0)
+                if danger_level < resume_lvl:
+                    resume_lvl = danger_level
+                    self.resume_levels[key] = resume_lvl
+                fast_mode = self.fast_modes.get(key, False)
+                if danger_level >= 1 and danger_level > resume_lvl and not fast_mode:
+                    fast_mode = True
+                    self.fast_modes[key] = True
+
                 pkt = pack_gateway_packet(
                     gateway_mac=gw_mac,
                     node_id=node_id,
@@ -211,9 +282,9 @@ class Simulator:
                     batt_pct=node.get("batt_pct", 90.0),
                     sos_active=False,
                     danger_level=danger_level,
-                    fast_mode=danger_level > 0,
-                    buzzer_on=False,
-                    last_cmd_seq=0,
+                    fast_mode=fast_mode,
+                    buzzer_on=self.buzzer_states.get(key, False),
+                    last_cmd_seq=self.last_cmd_seqs.get(key, 0),
                 )
 
                 req = urllib.request.Request(
@@ -228,6 +299,8 @@ class Simulator:
                     with urllib.request.urlopen(req, timeout=2.0) as resp:
                         if resp.status == 200:
                             sent_count += 1
+                            resp_body = resp.read().decode("utf-8", errors="ignore")
+                            self._apply_server_commands(gw_mac, resp_body)
                 except Exception:
                     pass
         return sent_count
@@ -320,11 +393,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Standalone Telemetry Packet Simulator")
     parser.add_argument("--url", default="http://127.0.0.1:8000/api/ingest", help="Target ingest endpoint")
     parser.add_argument("--once", action="store_true", help="Send a single burst of telemetry packets")
+    parser.add_argument("--reset-counter", action="store_true", help="Reset node packet counters to 0 before sending")
     parser.add_argument("--sos", action="store_true", help="Send 3 SOS burst packets 100ms apart plus follow-up SOS packet")
     parser.add_argument("--interval", type=float, default=5.0, help="Interval in seconds between simulation steps")
     args = parser.parse_args()
 
     sim = Simulator(target_url=args.url)
+    if args.reset_counter:
+        sim.reset_counter()
     if args.sos:
         count = sim.send_sos()
         print(f"[simulator] Sent {count} SOS packets in burst.")

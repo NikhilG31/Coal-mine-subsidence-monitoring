@@ -157,7 +157,7 @@ if SHIFT_LOOKAHEAD_H <= 0:
 
 # Step 10: Notifications Configuration
 NOTIFICATIONS_ENABLED: bool = os.getenv("NOTIFICATIONS_ENABLED", "true").lower() in ("true", "1", "yes")
-TELEGRAM_BOT_TOKEN: Optional[str] = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_ENCRYPTION_KEY: str = os.getenv("TELEGRAM_ENCRYPTION_KEY", "")
 TWILIO_ACCOUNT_SID: Optional[str] = os.getenv("TWILIO_ACCOUNT_SID")
 TWILIO_AUTH_TOKEN: Optional[str] = os.getenv("TWILIO_AUTH_TOKEN")
 TWILIO_WHATSAPP_FROM: Optional[str] = os.getenv("TWILIO_WHATSAPP_FROM")
@@ -192,8 +192,8 @@ if DASHBOARD_BASE_URL and DASHBOARD_BASE_URL.strip():
 
 
 def is_telegram_configured() -> bool:
-    """Returns True if Telegram bot credentials are fully configured."""
-    return bool(TELEGRAM_BOT_TOKEN and TELEGRAM_BOT_TOKEN.strip())
+    """Returns True if per-user Telegram encryption key is configured (tokens are per-user, not global)."""
+    return bool(TELEGRAM_ENCRYPTION_KEY and TELEGRAM_ENCRYPTION_KEY.strip() and "change_me" not in TELEGRAM_ENCRYPTION_KEY.lower())
 
 
 def is_whatsapp_configured() -> bool:
@@ -232,3 +232,18 @@ def validate_jwt_secret() -> None:
         raise ValueError("JWT_SECRET cannot contain 'CHANGE_ME'.")
     if len(set(JWT_SECRET)) < 12:
         raise ValueError("JWT_SECRET must contain at least 12 distinct characters.")
+
+
+def validate_telegram_encryption_key() -> None:
+    """Enforces that TELEGRAM_ENCRYPTION_KEY is a valid Fernet key and contains no CHANGE_ME."""
+    from cryptography.fernet import Fernet
+
+    raw = (TELEGRAM_ENCRYPTION_KEY or "").strip()
+    if not raw:
+        raise ValueError("TELEGRAM_ENCRYPTION_KEY environment variable is required.")
+    if "change_me" in raw.lower():
+        raise ValueError("TELEGRAM_ENCRYPTION_KEY cannot contain 'CHANGE_ME'.")
+    try:
+        Fernet(raw.encode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"TELEGRAM_ENCRYPTION_KEY must be a valid 32-byte urlsafe base64 Fernet key: {exc}") from exc

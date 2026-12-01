@@ -26,6 +26,8 @@ let pollTimer = null;
 let audioChimeEnabled = true;
 let audioCtx = null;
 let lastKnownWorstStatus = "normal";
+let activeBannerStateKey = null;
+let dismissedBannerStateKey = null;
 
 // Auth State
 let currentUser = null;
@@ -149,15 +151,26 @@ function createNeoMarkerHtml(node) {
   `;
 }
 
+function isNodePlaced(node) {
+  return (node.placed !== false) && node.latitude != null && node.longitude != null;
+}
+
+function getNodeMarkerKey(node) {
+  if (node.gateway_mac_address) {
+    return `${node.gateway_mac_address}:${node.node_id}`;
+  }
+  return `worker:${node.location_name || "node"}:${node.node_id}`;
+}
+
 function updateMapMarkers(nodes) {
   const activeKeys = new Set();
   let placedCount = 0;
 
   nodes.forEach(node => {
-    if (!node.placed || node.latitude == null || node.longitude == null) return;
+    if (!isNodePlaced(node)) return;
     placedCount++;
 
-    const key = `${node.gateway_mac_address}:${node.node_id}`;
+    const key = getNodeMarkerKey(node);
     activeKeys.add(key);
     placedNodesMap[key] = node;
 
@@ -180,11 +193,13 @@ function updateMapMarkers(nodes) {
           openInspectorDrawer(node);
         });
 
+      const gwLine = node.gateway_mac_address
+        ? `GW: ${escapeHtml(node.gateway_mac_address)}<br/>`
+        : "";
       // Neo-brutalist tooltip
       marker.bindTooltip(`
-        <strong>${node.location_name || `Node ${node.node_id}`}</strong><br/>
-        GW: ${node.gateway_mac_address}<br/>
-        Status: <strong>${(node.status || 'NORMAL').toUpperCase()}</strong><br/>
+        <strong>${escapeHtml(node.location_name || `Node ${node.node_id}`)}</strong><br/>
+        ${gwLine}Status: <strong>${(node.status || 'NORMAL').toUpperCase()}</strong><br/>
         Tilt: (${node.tilt_x.toFixed(2)}°, ${node.tilt_y.toFixed(2)}°)<br/>
         Vib RMS: ${node.vibration_magnitude.toFixed(3)}g
       `, { offset: [0, -25] });
@@ -464,6 +479,8 @@ function initCharts() {
 
 async function openInspectorDrawer(node) {
   selectedNode = node;
+  window.selectedNode = node;
+  window.currentNodeId = node.id;
   const drawer = document.getElementById("inspectorDrawer");
   const backdrop = document.getElementById("drawerBackdrop");
 
@@ -473,7 +490,9 @@ async function openInspectorDrawer(node) {
   // Fill in Header & Status Stamp
   const titleText = node.location_name ? `${node.location_name.toUpperCase()} (#${node.node_id})` : `NODE #${node.node_id}`;
   document.getElementById("drawerNodeTitle").textContent = titleText;
-  document.getElementById("drawerGatewayMac").textContent = `GW MAC: ${node.gateway_mac_address}`;
+  document.getElementById("drawerGatewayMac").textContent = node.gateway_mac_address
+    ? `GW MAC: ${node.gateway_mac_address}`
+    : "Tunnel Sensor (Worker View)";
 
   const isOffline = node.online === false;
   const status = isOffline ? "offline" : (node.status || "normal").toLowerCase();
@@ -482,11 +501,14 @@ async function openInspectorDrawer(node) {
   stamp.className = `status-stamp ${status}`;
 
   // Battery gauge
-  const battV = node.battery_voltage ? node.battery_voltage.toFixed(2) : "4.00";
-  const battPct = node.battery_percentage ? node.battery_percentage.toFixed(0) : "100";
+  const battPct = node.battery_percentage != null ? node.battery_percentage.toFixed(0) : "100";
   const battBadge = document.getElementById("drawerBatteryBadge");
   const isLowBatt = node.low_battery || (node.battery_percentage <= 20.0);
-  battBadge.innerHTML = `${isLowBatt ? "🪫" : "🔋"} ${battV} V · ${battPct}%`;
+  if (node.battery_voltage != null) {
+    battBadge.innerHTML = `${isLowBatt ? "🪫" : "🔋"} ${node.battery_voltage.toFixed(2)} V · ${battPct}%`;
+  } else {
+    battBadge.innerHTML = `${isLowBatt ? "🪫" : "🔋"} ${battPct}%`;
+  }
   battBadge.style.color = isLowBatt ? "var(--blood)" : "var(--ink)";
 
   document.getElementById("drawerLowBattAlert").style.display = isLowBatt ? "flex" : "none";
@@ -503,29 +525,108 @@ async function openInspectorDrawer(node) {
   // Reasons & Meta
   const reasons = (node.reasons && node.reasons.length) ? node.reasons.join(" • ") : "All metrics within baseline";
   document.getElementById("drawerReasons").textContent = reasons;
-  document.getElementById("drawerCounter").textContent = node.counter || "0";
+  document.getElementById("drawerCounter").textContent = node.counter ?? "0";
   document.getElementById("drawerAge").textContent = `${node.age_s != null ? node.age_s.toFixed(0) : "0"}s ago`;
 
   // Placement info
   const coordsEl = document.getElementById("drawerLocationCoords");
-  if (node.placed && node.latitude != null) {
+  if (isNodePlaced(node)) {
     coordsEl.textContent = `Lat: ${node.latitude.toFixed(5)}, Lng: ${node.longitude.toFixed(5)}`;
   } else {
     coordsEl.textContent = "Unplaced on surface map";
   }
 
-  // Update Excel Export button
-  const dlBtn = document.getElementById("btnDownloadNodeExcel");
-  dlBtn.href = `/api/export.xlsx?gateway=${encodeURIComponent(node.gateway_mac_address)}&node_id=${node.node_id}`;
+  // Server-side tilt recalibration card (Superiors only)
+  const recalSec = document.getElementById("drawerRecalibrateSection");
+  if (recalSec) {
+    const isSuperior = currentUser && ["manager", "safety_officer", "engineer"].includes(currentUser.role);
+    recalSec.style.display = isSuperior ? "block" : "none";
+    const oxVal = Number(node.tilt_x_offset || 0);
+    const oyVal = Number(node.tilt_y_offset || 0);
+    const ox = oxVal.toFixed(3);
+    const oy = oyVal.toFixed(3);
+    const offEl = document.getElementById("drawerTiltOffset");
+    if (offEl) offEl.textContent = `Baseline Offset: X ${oxVal >= 0 ? "+" : ""}${ox}° · Y ${oyVal >= 0 ? "+" : ""}${oy}°`;
+    const msgEl = document.getElementById("drawerRecalibrateMsg");
+    if (msgEl) msgEl.textContent = "";
+  }
 
-  // Fetch telemetry history (last 2-3 mins = 36 points)
-  await updateInspectorCharts(node.gateway_mac_address, node.node_id);
+  // Downlink controls (Resume Normal Mode + Buzzer, Superiors only)
+  if (typeof updateDrawerCommandControls === "function") {
+    updateDrawerCommandControls(node);
+  }
+  if (typeof refreshCurrentNodeCommands === "function" && node.id) {
+    refreshCurrentNodeCommands(node.id);
+  }
+
+  // Update Excel Export button and charts (superiors only)
+  const dlBtn = document.getElementById("btnDownloadNodeExcel");
+  if (node.gateway_mac_address) {
+    if (dlBtn) {
+      dlBtn.style.display = "block";
+      dlBtn.href = `/api/export.xlsx?gateway=${encodeURIComponent(node.gateway_mac_address)}&node_id=${node.node_id}`;
+    }
+    await updateInspectorCharts(node.gateway_mac_address, node.node_id);
+  } else if (dlBtn) {
+    dlBtn.style.display = "none";
+  }
 }
 
 function closeInspectorDrawer() {
   document.getElementById("inspectorDrawer").classList.remove("open");
   document.getElementById("drawerBackdrop").style.display = "none";
   selectedNode = null;
+  window.selectedNode = null;
+  window.currentNodeId = null;
+}
+
+async function _submitTiltBaselineUpdate(method, pendingText, successFormatter) {
+  if (!selectedNode) return;
+  const targetNodeId = selectedNode.id;
+  const msgEl = document.getElementById("drawerRecalibrateMsg");
+  if (msgEl) {
+    msgEl.style.color = "var(--ink-2)";
+    msgEl.textContent = pendingText;
+  }
+  try {
+    const res = await apiFetch(`/api/nodes/${targetNodeId}/recalibrate`, { method });
+    await fetchDashboardData();
+    if (currentUser && ["manager", "safety_officer", "engineer"].includes(currentUser.role)) {
+      await fetchAlerts();
+    }
+    const pool = [...Object.values(placedNodesMap), ...unplacedNodesList];
+    const fresh = pool.find(n => n.id === targetNodeId);
+    if (fresh) {
+      await openInspectorDrawer(fresh);
+    }
+    const msgAfter = document.getElementById("drawerRecalibrateMsg");
+    if (msgAfter) {
+      msgAfter.style.color = "#15803d";
+      msgAfter.textContent = successFormatter(res);
+    }
+  } catch (err) {
+    const msgErr = document.getElementById("drawerRecalibrateMsg");
+    if (msgErr) {
+      msgErr.style.color = "#b91c1c";
+      msgErr.textContent = "Calibration update failed: " + err.message;
+    }
+  }
+}
+
+async function recalibrateCurrentNode() {
+  return _submitTiltBaselineUpdate(
+    "POST",
+    "Recalibrating baseline...",
+    res => `Baseline zeroed (offset X: ${res.tilt_x_offset.toFixed(3)}°, Y: ${res.tilt_y_offset.toFixed(3)}°).`,
+  );
+}
+
+async function resetNodeTiltBaseline() {
+  return _submitTiltBaselineUpdate(
+    "DELETE",
+    "Resetting baseline to (0, 0)...",
+    () => "Baseline offset reset to X +0.000° · Y +0.000°.",
+  );
 }
 
 async function updateInspectorCharts(gatewayMac, nodeId) {
@@ -659,15 +760,18 @@ async function fetchAlerts() {
   try {
     const data = await apiFetch("/api/alerts?status=open");
     const alerts = data.alerts || [];
-    renderAlertsTable(alerts);
+    const hazardEvents = data.hazard_events || [];
+    renderAlertsTable(hazardEvents, alerts);
 
-    const unacked = alerts.filter(a => !a.acknowledged_at && !a.resolved_at);
+    const unackedAlerts = alerts.filter(a => !a.acknowledged_at && !a.resolved_at);
+    const unackedHazards = hazardEvents.filter(e => !e.acknowledged_at && (e.new_level >= 2 || e.event_type === "sos"));
+    const totalUnacked = unackedAlerts.length + unackedHazards.length;
     if (banner) {
-      if (unacked.length > 0) {
+      if (totalUnacked > 0) {
         banner.style.display = "block";
         const bannerText = document.getElementById("alertBannerText");
         if (bannerText) {
-          bannerText.innerHTML = `⚠️ ${unacked.length} active alert${unacked.length > 1 ? 's' : ''} <button class="neo-btn btn-small" style="background:#ffffff; color:#000; margin-left:8px;" onclick="scrollToAlerts()">View</button>`;
+          bannerText.innerHTML = `⚠️ ${totalUnacked} active alert${totalUnacked > 1 ? 's' : ''} <button class="neo-btn btn-small" style="background:#ffffff; color:#000; margin-left:8px;" onclick="scrollToAlerts()">View</button>`;
         }
       } else {
         banner.style.display = "none";
@@ -685,38 +789,79 @@ function scrollToAlerts() {
   }
 }
 
-function renderAlertsTable(alerts) {
+function renderAlertsTable(hazardEvents, alerts) {
   const tbody = document.getElementById("alertsTableBody");
   if (!tbody) return;
-  if (!alerts.length) {
+  const eventsList = Array.isArray(hazardEvents) ? hazardEvents : [];
+  const alertsList = Array.isArray(alerts) ? alerts : [];
+  if (!eventsList.length && !alertsList.length) {
     tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:var(--ink-3);">No active hazard or connectivity alerts.</td></tr>`;
     return;
   }
 
-  tbody.innerHTML = alerts.map(a => {
-    const ackBtn = a.acknowledged_at 
-      ? `<span style="color:var(--green); font-weight:700;">✓ Acked by ${a.acknowledged_by_name || 'Staff'}</span>` 
+  const hazardRows = eventsList.map(ev => {
+    const ackBtn = ev.acknowledged_at
+      ? `<span style="color:var(--green); font-weight:700;">✓ Acked by ${escapeHtml(ev.acknowledged_by_name || 'Staff')}</span>`
+      : `<button class="neo-btn btn-small" onclick="acknowledgeHazardEvent(${ev.id})">Acknowledge</button>`;
+
+    const timeStr = ev.ts ? new Date(ev.ts).toLocaleString() : "N/A";
+    const nodeLabel = `Node #${ev.node_no != null ? ev.node_no : ev.node_id}` + (ev.tunnel_name ? ` (${escapeHtml(ev.tunnel_name)})` : " (Unplaced)");
+    const gwMac = escapeHtml(ev.gateway_mac || `GW #${ev.gateway_id}`);
+    const lvlName = (ev.new_level_name || "normal").toLowerCase();
+    const prevName = (ev.prev_level_name || "normal").toUpperCase();
+    const isSos = ev.event_type === "sos";
+    const badgeClass = isSos ? "badge-critical" : `badge-${lvlName}`;
+    const badgeText = isSos ? "SOS (CRITICAL)" : `${prevName} → ${lvlName.toUpperCase()}`;
+    const badgeStyle = isSos ? `style="background:#ff0033; color:#fff;"` : "";
+    const telemetry = `Tilt (${Number(ev.tilt_x).toFixed(2)}°, ${Number(ev.tilt_y).toFixed(2)}°), Vib ${Number(ev.vib_rms).toFixed(3)}g${ev.shock ? " ⚡SHOCK" : ""}`;
+
+    return `
+      <tr>
+        <td style="white-space:nowrap;">${escapeHtml(timeStr)}</td>
+        <td><strong>${nodeLabel}</strong></td>
+        <td><code>${gwMac}</code></td>
+        <td><span class="badge-danger-level ${badgeClass}" ${badgeStyle}>${escapeHtml(badgeText)}</span></td>
+        <td style="font-family:var(--mono); font-size:11px;">${escapeHtml(telemetry)}</td>
+        <td>${ackBtn}</td>
+      </tr>
+    `;
+  });
+
+  const connRows = alertsList.map(a => {
+    const ackBtn = a.acknowledged_at
+      ? `<span style="color:var(--green); font-weight:700;">✓ Acked by ${escapeHtml(a.acknowledged_by_name || 'Staff')}</span>`
       : `<button class="neo-btn btn-small" onclick="acknowledgeAlert(${a.id})">Acknowledge</button>`;
 
-    const timeStr = a.opened_at ? new Date(a.opened_at).toLocaleTimeString() : "N/A";
+    const timeStr = a.opened_at ? new Date(a.opened_at).toLocaleString() : "N/A";
     const entityStr = a.node_id ? `Node #${a.node_id}` : `Gateway #${a.gateway_id}`;
 
     return `
       <tr>
-        <td style="white-space:nowrap;">${timeStr}</td>
+        <td style="white-space:nowrap;">${escapeHtml(timeStr)}</td>
         <td><strong>${entityStr}</strong></td>
         <td><code>GW #${a.gateway_id}</code></td>
-        <td><span class="badge-danger-level badge-critical">${a.kind}</span></td>
-        <td>${a.title}</td>
+        <td><span class="badge-danger-level badge-critical">${escapeHtml(a.kind)}</span></td>
+        <td>${escapeHtml(a.title)}</td>
         <td>${ackBtn}</td>
       </tr>
     `;
-  }).join("");
+  });
+
+  tbody.innerHTML = hazardRows.concat(connRows).join("");
 }
 
 async function acknowledgeAlert(alertId) {
   try {
     await apiFetch(`/api/alerts/${alertId}/ack`, { method: "POST" });
+    await fetchAlerts();
+  } catch (err) {
+    alert("Ack error: " + err.message);
+  }
+}
+
+async function acknowledgeHazardEvent(eventId) {
+  try {
+    await apiFetch(`/api/alerts/hazard/${eventId}/ack`, { method: "POST" });
     await fetchAlerts();
   } catch (err) {
     alert("Ack error: " + err.message);
@@ -729,6 +874,7 @@ function evaluateWorstDangerAndNotify(nodes) {
   const ranks = { "normal": 0, "watch": 1, "warning": 2, "critical": 3 };
 
   nodes.forEach(n => {
+    if (n.online === false) return;
     const s = (n.status || "normal").toLowerCase();
     if (ranks[s] > ranks[worst]) {
       worst = s;
@@ -739,15 +885,25 @@ function evaluateWorstDangerAndNotify(nodes) {
   const banner = document.getElementById("criticalAlertBanner");
   const bannerText = document.getElementById("alertBannerText");
 
-  if (ranks[worst] >= ranks["warning"]) {
-    banner.style.display = "block";
-    bannerText.innerHTML = `⚠️ <strong>SUBSIDENCE HAZARD [${worst.toUpperCase()}]:</strong> Node #${worstNode.node_id} (${worstNode.location_name || worstNode.gateway_mac_address}) triggered: Tilt (${worstNode.tilt_x.toFixed(2)}°, ${worstNode.tilt_y.toFixed(2)}°), Vib ${worstNode.vibration_magnitude.toFixed(3)}g!`;
-    
+  if (worstNode && ranks[worst] >= ranks["warning"]) {
+    const label = escapeHtml(worstNode.location_name || worstNode.gateway_mac_address || `Node ${worstNode.node_id}`);
+    const stateKey = `${getNodeMarkerKey(worstNode)}:${worst}`;
+    activeBannerStateKey = stateKey;
+
+    if (dismissedBannerStateKey !== stateKey) {
+      banner.style.display = "block";
+      bannerText.innerHTML = `⚠️ <strong>SUBSIDENCE HAZARD [${worst.toUpperCase()}]:</strong> Node #${worstNode.node_id} (${label}) triggered: Tilt (${worstNode.tilt_x.toFixed(2)}°, ${worstNode.tilt_y.toFixed(2)}°), Vib ${worstNode.vibration_magnitude.toFixed(3)}g!`;
+    } else {
+      banner.style.display = "none";
+    }
+
     // Play sound chime if status elevated
     if (ranks[worst] > ranks[lastKnownWorstStatus]) {
       playAlertChime(worst);
     }
   } else {
+    activeBannerStateKey = null;
+    dismissedBannerStateKey = null;
     banner.style.display = "none";
   }
 
@@ -755,6 +911,7 @@ function evaluateWorstDangerAndNotify(nodes) {
 }
 
 function dismissAlertBanner() {
+  dismissedBannerStateKey = activeBannerStateKey;
   document.getElementById("criticalAlertBanner").style.display = "none";
 }
 
@@ -771,29 +928,44 @@ async function fetchDashboardData() {
     // 2. Update Map Markers
     updateMapMarkers(nodes);
 
-    // 3. Unplaced nodes
-    const unplaced = nodes.filter(n => !n.placed);
-    renderUnplacedNodes(unplaced);
+    const isSuperior = currentUser && ["manager", "safety_officer", "engineer"].includes(currentUser.role);
+    if (isSuperior) {
+      // 3. Unplaced nodes (superiors only)
+      const unplaced = nodes.filter(n => n.placed === false);
+      renderUnplacedNodes(unplaced);
 
-    // 4. Gateways tree
-    const gwRes = await apiFetch("/api/gateways");
-    renderGatewaysTree(gwRes.gateways || []);
+      // 4. Gateways tree (superiors only)
+      const gwRes = await apiFetch("/api/gateways");
+      renderGatewaysTree(gwRes.gateways || []);
+    }
 
     // 5. Check danger level alerts & banner
     evaluateWorstDangerAndNotify(nodes);
 
-    // 6. If inspector drawer is currently open for a node, refresh its charts live
+    // 6. If inspector drawer is currently open for a node, refresh its charts & mode live
     if (selectedNode) {
-      const currentFresh = nodes.find(n => n.gateway_mac_address === selectedNode.gateway_mac_address && n.node_id === selectedNode.node_id);
+      const selKey = getNodeMarkerKey(selectedNode);
+      const currentFresh = nodes.find(n => getNodeMarkerKey(n) === selKey);
       if (currentFresh) {
+        selectedNode = currentFresh;
+        window.selectedNode = currentFresh;
+        window.currentNodeId = currentFresh.id;
         // Re-read telemetry without resetting user selection
         document.getElementById("drawerTiltX").textContent = `${currentFresh.tilt_x >= 0 ? "+" : ""}${currentFresh.tilt_x.toFixed(2)}°`;
         document.getElementById("drawerTiltY").textContent = `${currentFresh.tilt_y >= 0 ? "+" : ""}${currentFresh.tilt_y.toFixed(2)}°`;
         document.getElementById("drawerVibRMS").textContent = `${currentFresh.vibration_magnitude.toFixed(3)} g`;
-        document.getElementById("drawerCounter").textContent = currentFresh.counter || "0";
+        document.getElementById("drawerCounter").textContent = currentFresh.counter ?? "0";
         document.getElementById("drawerAge").textContent = `${currentFresh.age_s != null ? currentFresh.age_s.toFixed(0) : "0"}s ago`;
+        if (typeof updateDrawerCommandControls === "function") {
+          updateDrawerCommandControls(currentFresh);
+        }
+        if (typeof refreshCurrentNodeCommands === "function" && currentFresh.id) {
+          refreshCurrentNodeCommands(currentFresh.id);
+        }
       }
-      await updateInspectorCharts(selectedNode.gateway_mac_address, selectedNode.node_id);
+      if (selectedNode.gateway_mac_address) {
+        await updateInspectorCharts(selectedNode.gateway_mac_address, selectedNode.node_id);
+      }
     }
   } catch (err) {
     console.warn("Dashboard sync error:", err);
@@ -812,7 +984,7 @@ function startPolling() {
   if (alertsPollTimer) clearInterval(alertsPollTimer);
   alertsPollTimer = setInterval(() => {
     fetchAlerts();
-  }, 10000); // 10-second polling for alerts
+  }, 4000); // 4-second live polling for hazard event log and alerts
 }
 
 // ==========================================
@@ -891,8 +1063,14 @@ function updateUserBadge(user) {
   const btnAddUser = document.getElementById("btnAddUser");
   if (btnAddUser) btnAddUser.style.display = isManager ? "inline-flex" : "none";
 
+  const btnUsersAdmin = document.getElementById("btnUsersAdmin");
+  if (btnUsersAdmin) btnUsersAdmin.style.display = isManager ? "inline-flex" : "none";
+
   const btnManageMines = document.getElementById("btnManageMines");
   if (btnManageMines) btnManageMines.style.display = isManager ? "inline-flex" : "none";
+
+  const btnMyNotif = document.getElementById("btnMyNotifConfig");
+  if (btnMyNotif) btnMyNotif.style.display = "inline-flex";
 
   const btnNotif = document.getElementById("btnNotifConfig");
   if (btnNotif) btnNotif.style.display = isSuperior ? "inline-flex" : "none";
@@ -1007,9 +1185,29 @@ async function handleLogout() {
   location.reload();
 }
 
-// Add User Modal (Manager Only)
-function openAddUserModal() {
+// Add User Modal & Company User Management (Manager Only)
+async function openAddUserModal() {
   document.getElementById("addUserModal").classList.add("open");
+  const listEl = document.getElementById("newUserMinesList");
+  if (listEl) {
+    listEl.innerHTML = `<div style="font-size:11px; color:var(--ink-3);">Loading mines...</div>`;
+    try {
+      const mRes = await apiFetch("/api/mines");
+      const mines = mRes.mines || [];
+      if (!mines.length) {
+        listEl.innerHTML = `<div style="font-size:11px; color:var(--ink-3);">No mines created yet.</div>`;
+      } else {
+        listEl.innerHTML = mines.map((m, idx) => `
+          <label style="display:flex; align-items:center; gap:6px; font-size:12px; cursor:pointer;">
+            <input type="checkbox" class="new-user-mine-cb" value="${m.id}" ${mines.length === 1 && idx === 0 ? "checked" : ""}>
+            <span>${escapeHtml(m.name)} (#${m.id})</span>
+          </label>
+        `).join("");
+      }
+    } catch (err) {
+      listEl.innerHTML = `<div style="font-size:11px; color:var(--blood);">Failed to load mines: ${escapeHtml(err.message)}</div>`;
+    }
+  }
 }
 function closeAddUserModal() {
   document.getElementById("addUserModal").classList.remove("open");
@@ -1021,6 +1219,8 @@ async function handleCreateUserSubmit(e) {
   const fn = document.getElementById("newFullName").value.trim();
   const r = document.getElementById("newRole").value;
   const p = document.getElementById("newPassword").value;
+  const mineCbs = document.querySelectorAll(".new-user-mine-cb:checked");
+  const mineIds = Array.from(mineCbs).map(cb => parseInt(cb.value, 10)).filter(n => !Number.isNaN(n));
 
   try {
     await apiFetch("/api/users", {
@@ -1030,13 +1230,167 @@ async function handleCreateUserSubmit(e) {
         full_name: fn,
         role: r,
         initial_password: p,
-        mine_ids: [],
+        mine_ids: mineIds,
       }),
     });
     alert(`User '${u}' created successfully with role '${r}'.`);
+    e.target.reset();
     closeAddUserModal();
+    const usersModal = document.getElementById("usersModal");
+    if (usersModal && usersModal.classList.contains("open")) {
+      await loadUsersList();
+    }
   } catch (err) {
     alert("Failed to create user: " + err.message);
+  }
+}
+
+async function openUsersModal() {
+  const modal = document.getElementById("usersModal");
+  if (!modal) return;
+  modal.classList.add("open");
+  await loadUsersList();
+}
+
+function closeUsersModal() {
+  const modal = document.getElementById("usersModal");
+  if (modal) modal.classList.remove("open");
+}
+
+async function loadUsersList() {
+  const container = document.getElementById("usersListContainer");
+  if (!container) return;
+  container.innerHTML = `<div style="font-family:var(--mono); font-size:12px; color:var(--ink-3);">Loading company users...</div>`;
+  try {
+    const [uRes, mRes] = await Promise.all([apiFetch("/api/users"), apiFetch("/api/mines")]);
+    const users = uRes.users || [];
+    const mines = mRes.mines || [];
+    const mineNameById = Object.fromEntries(mines.map(m => [m.id, m.name]));
+
+    const allTunnels = [];
+    for (const m of mines) {
+      try {
+        const tRes = await apiFetch(`/api/mines/${m.id}/tunnels`);
+        (tRes.tunnels || []).forEach(t => allTunnels.push({ ...t, mine_name: m.name }));
+      } catch (_) {}
+    }
+    const tunnelById = Object.fromEntries(allTunnels.map(t => [t.id, t]));
+
+    if (!users.length) {
+      container.innerHTML = `<div style="font-size:12px; color:var(--ink-3);">No users found.</div>`;
+      return;
+    }
+
+    container.innerHTML = users.map(u => {
+      const assignedMineIds = u.mine_ids || [];
+      const assignedTunnelIds = u.tunnel_ids || [];
+      const unassignedMines = mines.filter(m => !assignedMineIds.includes(m.id));
+      const assignableTunnels = allTunnels.filter(t => assignedMineIds.includes(t.mine_id) && !assignedTunnelIds.includes(t.id));
+
+      const mBadges = assignedMineIds.length
+        ? assignedMineIds.map(mid => `
+            <span style="display:inline-flex; align-items:center; gap:4px; background:var(--paper-3); border:1px solid var(--ink); padding:2px 6px; font-size:11px; font-family:var(--mono);">
+              ${escapeHtml(mineNameById[mid] || ("Mine #" + mid))}
+              <button type="button" onclick="unassignUserMine(${u.id}, ${mid})" title="Unassign Mine" style="background:none; border:none; box-shadow:none !important; padding:0 2px; cursor:pointer; font-weight:700; color:var(--blood);">✕</button>
+            </span>
+          `).join(" ")
+        : `<span style="font-size:11px; color:var(--ink-3); font-style:italic;">${u.role === "manager" ? "All Company Mines (Implicit)" : "No mines assigned"}</span>`;
+
+      const tBadges = assignedTunnelIds.length
+        ? assignedTunnelIds.map(tid => {
+            const t = tunnelById[tid];
+            const label = t ? `${t.mine_name} → ${t.name}` : `Tunnel #${tid}`;
+            return `
+              <span style="display:inline-flex; align-items:center; gap:4px; background:#e0f2fe; border:1px solid var(--ink); padding:2px 6px; font-size:11px; font-family:var(--mono);">
+                ${escapeHtml(label)}
+                <button type="button" onclick="unassignUserTunnel(${u.id}, ${tid})" title="Unassign Tunnel" style="background:none; border:none; box-shadow:none !important; padding:0 2px; cursor:pointer; font-weight:700; color:var(--blood);">✕</button>
+              </span>
+            `;
+          }).join(" ")
+        : `<span style="font-size:11px; color:var(--ink-3); font-style:italic;">No tunnel assignments</span>`;
+
+      const mineAssignCtrl = unassignedMines.length ? `
+        <div style="display:flex; gap:6px; align-items:center; margin-top:6px;">
+          <select id="assignMineSel_${u.id}" class="form-select" style="max-width:260px; padding:3px 6px; font-size:11px;">
+            ${unassignedMines.map(m => `<option value="${m.id}">${escapeHtml(m.name)}</option>`).join("")}
+          </select>
+          <button type="button" class="neo-btn btn-small" onclick="assignUserMine(${u.id})">+ Assign Mine</button>
+        </div>
+      ` : "";
+
+      const tunnelAssignCtrl = assignableTunnels.length ? `
+        <div style="display:flex; gap:6px; align-items:center; margin-top:6px;">
+          <select id="assignTunnelSel_${u.id}" class="form-select" style="max-width:300px; padding:3px 6px; font-size:11px;">
+            ${assignableTunnels.map(t => `<option value="${t.id}">${escapeHtml(t.mine_name)} → ${escapeHtml(t.name)} (${escapeHtml(t.code)})</option>`).join("")}
+          </select>
+          <button type="button" class="neo-btn btn-small btn-primary" onclick="assignUserTunnel(${u.id})">+ Assign Tunnel</button>
+        </div>
+      ` : (assignedMineIds.length ? `<div style="font-size:10px; color:var(--ink-3); margin-top:4px;">All tunnels in assigned mines are already assigned (or none exist).</div>` : `<div style="font-size:10px; color:var(--ink-3); margin-top:4px;">Assign a mine first to assign tunnels.</div>`);
+
+      return `
+        <div class="zine-box" style="padding:12px; background:#fff;">
+          <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #ddd; padding-bottom:6px;">
+            <div>
+              <strong>${escapeHtml(u.full_name)}</strong>
+              <span style="font-family:var(--mono); font-size:11px; color:var(--ink-3);">@${escapeHtml(u.username)}</span>
+              <span class="role-tag">${escapeHtml(u.role.toUpperCase())}</span>
+              ${!u.active ? `<span style="color:var(--blood); font-weight:700; font-size:11px; margin-left:6px;">[INACTIVE]</span>` : ""}
+            </div>
+            <div style="font-family:var(--mono); font-size:11px; color:var(--ink-3);">User #${u.id}</div>
+          </div>
+          <div style="margin-top:8px; font-size:12px;">
+            <div><strong>Mines:</strong> ${mBadges}</div>
+            ${mineAssignCtrl}
+          </div>
+          <div style="margin-top:8px; font-size:12px; border-top:1px dashed #eee; padding-top:8px;">
+            <div><strong>Tunnels (Notification Targeting):</strong> ${tBadges}</div>
+            ${tunnelAssignCtrl}
+          </div>
+        </div>
+      `;
+    }).join("");
+  } catch (err) {
+    container.innerHTML = `<div style="color:var(--blood); font-weight:700;">Error loading users: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function assignUserMine(userId) {
+  const sel = document.getElementById(`assignMineSel_${userId}`);
+  if (!sel || !sel.value) return;
+  try {
+    await apiFetch(`/api/users/${userId}/mines/${sel.value}`, { method: "POST" });
+    await loadUsersList();
+  } catch (err) {
+    alert("Failed to assign mine: " + err.message);
+  }
+}
+
+async function unassignUserMine(userId, mineId) {
+  try {
+    await apiFetch(`/api/users/${userId}/mines/${mineId}`, { method: "DELETE" });
+    await loadUsersList();
+  } catch (err) {
+    alert("Failed to unassign mine: " + err.message);
+  }
+}
+
+async function assignUserTunnel(userId) {
+  const sel = document.getElementById(`assignTunnelSel_${userId}`);
+  if (!sel || !sel.value) return;
+  try {
+    await apiFetch(`/api/users/${userId}/tunnels/${sel.value}`, { method: "POST" });
+    await loadUsersList();
+  } catch (err) {
+    alert("Failed to assign tunnel: " + err.message);
+  }
+}
+
+async function unassignUserTunnel(userId, tunnelId) {
+  try {
+    await apiFetch(`/api/users/${userId}/tunnels/${tunnelId}`, { method: "DELETE" });
+    await loadUsersList();
+  } catch (err) {
+    alert("Failed to unassign tunnel: " + err.message);
   }
 }
 
@@ -1107,6 +1461,7 @@ async function handleTriggerHazardSubmit(e) {
     });
     closeHazardModal();
     await fetchDashboardData();
+    await fetchAlerts();
     const key = `${mac}:${nodeId}`;
     if (placedNodesMap[key]) {
       openInspectorDrawer(placedNodesMap[key]);

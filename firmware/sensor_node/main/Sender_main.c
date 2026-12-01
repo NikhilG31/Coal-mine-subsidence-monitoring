@@ -1,20 +1,23 @@
-#include <stdio.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include <string.h>
 #include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
-#include "esp_wifi.h"
-#include "esp_netif.h"
-#include "nvs_flash.h"
-#include "esp_now.h"
-#include "esp_log.h"
-#include "esp_mac.h"
-#include "esp_timer.h"
 #include "driver/gpio.h"
 #include "driver/i2c.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_netif.h"
+#include "esp_now.h"
+#include "esp_task_wdt.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nvs_flash.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "espnow_sensor";
 
@@ -28,27 +31,30 @@ static const char *TAG = "espnow_sensor";
 #define MPU6050_ADDR               0x68
 #define MPU6050_REG_PWR_MGMT_1     0x6B
 #define MPU6050_REG_ACCEL_XOUT     0x3B
+#define MPU6050_BOOT_RETRIES       5
 
 #define VIBRATION_SENSOR_PIN       GPIO_NUM_4
 #define RECALIBRATE_BUTTON_PIN     GPIO_NUM_18
-#define SOS_BUTTON_PIN             GPIO_NUM_19   /* Button between GPIO19 and GND */
+#define SOS_BUTTON_PIN             GPIO_NUM_19
 
-#define SOS_DEBOUNCE_MS            300           /* Ignore re-triggers within this time */
-#define SOS_BURST_COUNT            3             /* Send the SOS packet this many times */
-#define SOS_BURST_GAP_MS           100           /* Gap between burst packets */
+#define SOS_HOLD_MS                CONFIG_NODE_SOS_HOLD_MS
+#define RECAL_HOLD_MS              CONFIG_NODE_RECAL_HOLD_MS
+#define SOS_RETRY_GAP_MS           250
+#define SOS_ACK_WAIT_MS            200
+#define SOS_MAX_RETRIES            20
 
-/* Buzzer (driven by server commands). ASSUMED pin/polarity: change to match your wiring. */
-#define BUZZER_PIN                 GPIO_NUM_23
-#define BUZZER_ACTIVE_LEVEL        1             /* 1 = buzzer sounds when the pin is HIGH */
-#define BUZZER_AUTO_OFF_MS         60000         /* Safety: buzzer stops itself after this long */
+#define BUZZER_PIN                 ((gpio_num_t)CONFIG_NODE_BUZZER_PIN)
+#define BUZZER_ACTIVE_LEVEL        1
+#define BUZZER_AUTO_OFF_MS         60000
 
-#define WIFI_CHANNEL               7
+#define WIFI_CHANNEL               CONFIG_NODE_WIFI_CHANNEL
+#define TWDT_TIMEOUT_MS            15000
 
 #define WINDOW_SAMPLES             100
 #define SAMPLE_PERIOD_MS           10
 #define CAL_WINDOWS                5
-#define SEND_INTERVAL_NORMAL_MS    5000          /* Normal reporting interval */
-#define SEND_INTERVAL_FAST_MS      2000          /* Reporting interval while in fast mode */
+#define SEND_INTERVAL_NORMAL_MS    5000
+#define SEND_INTERVAL_FAST_MS      2000
 #define MEASUREMENT_WINDOW_MS      (WINDOW_SAMPLES * SAMPLE_PERIOD_MS)
 
 _Static_assert(SEND_INTERVAL_FAST_MS > MEASUREMENT_WINDOW_MS,
@@ -65,49 +71,121 @@ _Static_assert(SEND_INTERVAL_FAST_MS > MEASUREMENT_WINDOW_MS,
 #define M_PI 3.14159265358979323846
 #endif
 
-/* Gateway receiver's Wi-Fi STA MAC address. */
+/* Gateway receiver's Wi-Fi STA MAC address (overridden from CONFIG_NODE_GATEWAY_MAC). */
 static uint8_t receiver_mac[6] = {
     0x38, 0x3E, 0x51, 0x57, 0x63, 0x50
 };
 
 /*
- * Must exactly match the gateway's ESP-NOW receive structure.
- * NOTE: sos_active was appended at the END, so the gateway struct must be
- * updated with the same field in the same position.
+ * 37-byte ESP-NOW payload (frozen wire format).
  */
 typedef struct __attribute__((packed)) {
     uint8_t  mac_address[6];
     uint32_t counter;
-    float    tiltX;                 // Pitch change from startup baseline
-    float    tiltY;                 // Roll change from startup baseline
-    float    vibration_magnitude;   // MPU6050 vibration RMS in g
-    bool     vibration_detected;    // Direct SW160 digital state
-    float    battery_voltage;       // Temporary placeholder
-    float    battery_percentage;    // Temporary placeholder
-    bool     sos_active;            // true = SOS button was pressed
-    uint8_t  danger_level;          // 0 normal, 1 watch, 2 warning, 3 critical
-    bool     fast_mode;             // true = reporting every 2 s
-    bool     buzzer_on;             // true = buzzer currently sounding
-    uint16_t last_cmd_seq;          // last server command applied (acknowledgement)
+    float    tiltX;                 /* Pitch change from startup baseline */
+    float    tiltY;                 /* Roll change from startup baseline */
+    float    vibration_magnitude;   /* MPU6050 vibration RMS in g */
+    bool     vibration_detected;    /* Direct SW160 digital state */
+    float    battery_voltage;       /* Temporary placeholder */
+    float    battery_percentage;    /* Temporary placeholder */
+    bool     sos_active;            /* true = SOS button was held >= 2s */
+    uint8_t  danger_level;          /* 0 normal, 1 watch, 2 warning, 3 critical */
+    bool     fast_mode;             /* true = reporting every 2 s */
+    bool     buzzer_on;             /* true = buzzer currently sounding */
+    uint16_t last_cmd_seq;          /* last server command applied */
 } payload_t;
 
 _Static_assert(sizeof(payload_t) == 37, "payload_t must be 37 bytes");
 
-static uint8_t sender_mac[6];
-static uint32_t packet_counter = 0;   /* Shared by main loop and SOS task (guarded by mux) */
+static uint8_t  sender_mac[6];
+static uint32_t packet_counter = 0;
 
-/*
- * SW160 interrupt event latch.
- * Any rising edge is remembered until the next ESP-NOW packet is prepared.
- */
-static volatile bool sw160_event_latched = false;
+static volatile bool sw160_event_latched   = false;
 static volatile bool recalibrate_requested = false;
-static volatile bool sos_event_latched = false;
-static portMUX_TYPE sw160_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool sos_event_latched     = false;
+static portMUX_TYPE  sw160_mux             = portMUX_INITIALIZER_UNLOCKED;
 
-/* Most recent regular reading; the SOS packet reuses it for context. */
-static payload_t latest_packet;
-static TaskHandle_t sos_task_handle = NULL;
+static payload_t         latest_packet;
+static TaskHandle_t      sos_task_handle = NULL;
+static SemaphoreHandle_t espnow_tx_mux   = NULL;
+static SemaphoreHandle_t tx_ack_sem      = NULL;
+static volatile bool     last_tx_success = false;
+
+/* ------------------------------------------------------------------------- */
+/* Watchdog helpers                                                          */
+/* ------------------------------------------------------------------------- */
+
+static void twdt_init_and_subscribe_current(void)
+{
+    esp_task_wdt_config_t cfg = {
+        .timeout_ms = TWDT_TIMEOUT_MS,
+        .idle_core_mask = (1U << portNUM_PROCESSORS) - 1U,
+        .trigger_panic = true,
+    };
+    esp_err_t err = esp_task_wdt_reconfigure(&cfg);
+    if (err == ESP_ERR_INVALID_STATE) {
+        err = esp_task_wdt_init(&cfg);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "TWDT config failed: %s", esp_err_to_name(err));
+    }
+    err = esp_task_wdt_add(NULL);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_ARG) {
+        ESP_LOGW(TAG, "TWDT subscribe failed: %s", esp_err_to_name(err));
+    }
+}
+
+static void delay_ms_feeding_wdt(uint32_t total_ms)
+{
+    uint32_t elapsed = 0;
+    while (elapsed < total_ms) {
+        uint32_t step = total_ms - elapsed;
+        if (step > 500) {
+            step = 500;
+        }
+        vTaskDelay(pdMS_TO_TICKS(step));
+        esp_task_wdt_reset();
+        elapsed += step;
+    }
+}
+
+static bool confirm_button_hold(gpio_num_t pin, uint32_t hold_ms)
+{
+    uint32_t elapsed = 0;
+    const uint32_t poll_ms = 50;
+
+    while (elapsed < hold_ms) {
+        if (gpio_get_level(pin) != 0) {
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(poll_ms));
+        esp_task_wdt_reset();
+        elapsed += poll_ms;
+    }
+    return (gpio_get_level(pin) == 0);
+}
+
+static void wait_button_release(gpio_num_t pin)
+{
+    while (gpio_get_level(pin) == 0) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        esp_task_wdt_reset();
+    }
+}
+
+static void parse_gateway_mac_config(void)
+{
+    unsigned int b[6] = {0};
+    if (sscanf(CONFIG_NODE_GATEWAY_MAC, "%2x:%2x:%2x:%2x:%2x:%2x",
+               &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+        for (int i = 0; i < 6; i++) {
+            receiver_mac[i] = (uint8_t)b[i];
+        }
+    } else {
+        ESP_LOGW(TAG, "Invalid CONFIG_NODE_GATEWAY_MAC '%s'; using fallback MAC",
+                 CONFIG_NODE_GATEWAY_MAC);
+    }
+}
 
 /* ------------------------------------------------------------------------- */
 /* Danger level classification                                               */
@@ -115,7 +193,6 @@ static TaskHandle_t sos_task_handle = NULL;
 
 typedef enum { LVL_NORMAL = 0, LVL_WATCH, LVL_WARNING, LVL_CRITICAL } level_t;
 
-/* Lower bound of Watch / Warning / Critical. Keep in sync with the server rules. */
 static const float TILT_THRESHOLDS_DEG[3] = { 0.5f, 1.0f, 2.0f };
 static const float VIB_THRESHOLDS_G[3]    = { 0.05f, 0.15f, 0.30f };
 static const char *const LEVEL_NAMES[4]   = { "NORMAL", "WATCH", "WARNING", "CRITICAL" };
@@ -143,19 +220,20 @@ static level_t classify_level(float value, const float up[3], float hysteresis,
 enum {
     CMD_BUZZER_ON     = 1,
     CMD_BUZZER_OFF    = 2,
-    CMD_RESUME_NORMAL = 3,   /* leave fast mode, back to the normal interval */
+    CMD_RESUME_NORMAL = 3,
 };
 
-/* Must exactly match the gateway's command_t. */
 typedef struct __attribute__((packed)) {
-    uint8_t  magic;          /* CMD_MAGIC */
+    uint8_t  magic;
     uint8_t  cmd;
-    uint8_t  target_mac[6];  /* this node's MAC, or FF:FF:FF:FF:FF:FF for all */
-    uint16_t seq;            /* server-assigned, starts at 1; used to ignore repeats */
+    uint8_t  target_mac[6];
+    uint16_t seq;            /* 1..65535 from server; 0 = local gateway emergency */
 } command_t;
 
+_Static_assert(sizeof(command_t) == 10, "command_t must be 10 bytes");
+
 static volatile uint8_t  current_danger_level = LVL_NORMAL;
-static volatile bool     fast_mode            = false;  /* latched until RESUME_NORMAL */
+static volatile bool     fast_mode            = false;
 static volatile bool     buzzer_is_on         = false;
 static volatile uint16_t last_cmd_seq         = 0;
 static volatile bool     resume_requested     = false;
@@ -215,10 +293,6 @@ static void buzzer_init(void)
     ESP_LOGI(TAG, "Buzzer enabled on GPIO %d", BUZZER_PIN);
 }
 
-/*
- * ESP-NOW receive callback (Wi-Fi task context): validate, then act.
- * Only commands from the gateway and addressed to this node are accepted.
- */
 static void on_command_recv(const esp_now_recv_info_t *info,
                             const uint8_t *data, int len)
 {
@@ -247,7 +321,17 @@ static void on_command_recv(const esp_now_recv_info_t *info,
         return;
     }
 
-    /* Repeats of an already-applied command are ignored (still acknowledged). */
+    /* seq == 0 is reserved for local gateway emergency buzzer without touching last_cmd_seq. */
+    if (cmd.seq == 0) {
+        if (cmd.cmd == CMD_BUZZER_ON) {
+            esp_timer_stop(buzzer_timer);
+            buzzer_set(true);
+            esp_timer_start_once(buzzer_timer, (uint64_t)BUZZER_AUTO_OFF_MS * 1000ULL);
+            ESP_LOGW(TAG, "Local gateway emergency: BUZZER ON");
+        }
+        return;
+    }
+
     if (cmd.seq == last_cmd_seq) {
         ESP_LOGI(TAG, "Repeat command seq %u ignored", (unsigned)cmd.seq);
         return;
@@ -255,7 +339,7 @@ static void on_command_recv(const esp_now_recv_info_t *info,
 
     switch (cmd.cmd) {
     case CMD_BUZZER_ON:
-        esp_timer_stop(buzzer_timer);   /* restart the auto-off timer */
+        esp_timer_stop(buzzer_timer);
         buzzer_set(true);
         esp_timer_start_once(buzzer_timer, (uint64_t)BUZZER_AUTO_OFF_MS * 1000ULL);
         ESP_LOGW(TAG, "Command: BUZZER ON (seq %u)", (unsigned)cmd.seq);
@@ -282,34 +366,31 @@ static void on_command_recv(const esp_now_recv_info_t *info,
     last_cmd_seq = cmd.seq;
 }
 
-/* GPIO ISR: keep this short; do not log or perform I2C/ESP-NOW operations here. */
+/* ------------------------------------------------------------------------- */
+/* GPIO ISRs and state helpers                                               */
+/* ------------------------------------------------------------------------- */
+
 static void IRAM_ATTR sw160_gpio_isr_handler(void *arg)
 {
     (void)arg;
-
     portENTER_CRITICAL_ISR(&sw160_mux);
     sw160_event_latched = true;
     portEXIT_CRITICAL_ISR(&sw160_mux);
 }
 
-/* Read and clear all SW160 events accumulated since the previous packet. */
 static bool sw160_take_event(void)
 {
     bool detected;
-
     portENTER_CRITICAL(&sw160_mux);
     detected = sw160_event_latched;
     sw160_event_latched = false;
     portEXIT_CRITICAL(&sw160_mux);
-
     return detected;
 }
 
-/* Recalibration button ISR: latch the press until the main task handles it. */
 static void IRAM_ATTR recalibrate_button_isr_handler(void *arg)
 {
     (void)arg;
-
     portENTER_CRITICAL_ISR(&sw160_mux);
     recalibrate_requested = true;
     portEXIT_CRITICAL_ISR(&sw160_mux);
@@ -318,35 +399,16 @@ static void IRAM_ATTR recalibrate_button_isr_handler(void *arg)
 static bool take_recalibrate_request(void)
 {
     bool requested;
-
     portENTER_CRITICAL(&sw160_mux);
     requested = recalibrate_requested;
     recalibrate_requested = false;
     portEXIT_CRITICAL(&sw160_mux);
-
     return requested;
 }
 
-/*
- * SOS button ISR: debounce, latch the event (so the next regular packet also
- * carries it as a backup), and wake the SOS task to transmit immediately.
- */
 static void IRAM_ATTR sos_button_isr_handler(void *arg)
 {
     (void)arg;
-
-    static TickType_t last_tick = 0;
-    TickType_t now = xTaskGetTickCountFromISR();
-
-    if (last_tick != 0 && (now - last_tick) < pdMS_TO_TICKS(SOS_DEBOUNCE_MS)) {
-        return;
-    }
-    last_tick = now;
-
-    portENTER_CRITICAL_ISR(&sw160_mux);
-    sos_event_latched = true;
-    portEXIT_CRITICAL_ISR(&sw160_mux);
-
     BaseType_t higher_priority_woken = pdFALSE;
     if (sos_task_handle != NULL) {
         vTaskNotifyGiveFromISR(sos_task_handle, &higher_priority_woken);
@@ -354,35 +416,41 @@ static void IRAM_ATTR sos_button_isr_handler(void *arg)
     portYIELD_FROM_ISR(higher_priority_woken);
 }
 
-/* Read and clear a pending SOS event (used to piggyback on regular packets). */
 static bool sos_take_event(void)
 {
     bool pending;
-
     portENTER_CRITICAL(&sw160_mux);
     pending = sos_event_latched;
     sos_event_latched = false;
     portEXIT_CRITICAL(&sw160_mux);
-
     return pending;
 }
 
 static uint32_t next_packet_counter(void)
 {
     uint32_t value;
-
     portENTER_CRITICAL(&sw160_mux);
-    value = ++packet_counter;
+    /* Post-increment so both cold boot and post-calibration start at counter 0. */
+    value = packet_counter++;
     portEXIT_CRITICAL(&sw160_mux);
-
     return value;
+}
+
+static void reset_packet_counter(void)
+{
+    portENTER_CRITICAL(&sw160_mux);
+    packet_counter = 0;
+    portEXIT_CRITICAL(&sw160_mux);
 }
 
 static void on_sent(const esp_now_send_info_t *tx_info,
                     esp_now_send_status_t status)
 {
     (void)tx_info;
-
+    last_tx_success = (status == ESP_NOW_SEND_SUCCESS);
+    if (tx_ack_sem != NULL) {
+        xSemaphoreGive(tx_ack_sem);
+    }
     if (status == ESP_NOW_SEND_SUCCESS) {
         ESP_LOGI(TAG, "ESP-NOW packet delivered to gateway");
     } else {
@@ -391,17 +459,33 @@ static void on_sent(const esp_now_send_info_t *tx_info,
 }
 
 /*
- * Dedicated task: sleeps until the SOS button is pressed, then immediately
- * sends a short burst of SOS packets (independent of the 5 s sensor cycle).
+ * Dedicated task: monitors SOS button (GPIO19), requires a continuous 2 s hold,
+ * latches the backup flag, and retries ESP-NOW send until callback ACK succeeds.
  */
 static void sos_task(void *arg)
 {
     (void)arg;
+    twdt_init_and_subscribe_current();
 
     while (1) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+        esp_task_wdt_reset();
 
-        ESP_LOGW(TAG, "SOS button pressed! Sending SOS to gateway.");
+        if (gpio_get_level(SOS_BUTTON_PIN) != 0) {
+            continue;
+        }
+
+        ESP_LOGI(TAG, "SOS button pressed; hold for %d ms to trigger...", SOS_HOLD_MS);
+        if (!confirm_button_hold(SOS_BUTTON_PIN, SOS_HOLD_MS)) {
+            ESP_LOGI(TAG, "SOS button released before %d ms; ignored", SOS_HOLD_MS);
+            continue;
+        }
+
+        ESP_LOGW(TAG, "SOS CONFIRMED (%d ms hold)! Sending SOS to gateway.", SOS_HOLD_MS);
+
+        portENTER_CRITICAL(&sw160_mux);
+        sos_event_latched = true;
+        portEXIT_CRITICAL(&sw160_mux);
 
         payload_t sos_packet;
         portENTER_CRITICAL(&sw160_mux);
@@ -411,24 +495,49 @@ static void sos_task(void *arg)
         fill_status_fields(&sos_packet);
         sos_packet.sos_active = true;
 
-        for (int i = 0; i < SOS_BURST_COUNT; i++) {
+        bool acked = false;
+        for (int attempt = 0; attempt < SOS_MAX_RETRIES; attempt++) {
+            esp_task_wdt_reset();
             sos_packet.counter = next_packet_counter();
 
+            xSemaphoreTake(espnow_tx_mux, portMAX_DELAY);
+            xSemaphoreTake(tx_ack_sem, 0);
+            last_tx_success = false;
             esp_err_t err = esp_now_send(
                 receiver_mac, (const uint8_t *)&sos_packet, sizeof(sos_packet));
+            bool got_cb = (err == ESP_OK) &&
+                          (xSemaphoreTake(tx_ack_sem, pdMS_TO_TICKS(SOS_ACK_WAIT_MS)) == pdTRUE);
+            bool ok = got_cb && last_tx_success;
+            xSemaphoreGive(espnow_tx_mux);
 
             if (err == ESP_OK) {
-                ESP_LOGW(TAG, "SOS TX #%lu (%d/%d)",
+                ESP_LOGW(TAG, "SOS TX #%lu (attempt %d/%d, ack=%s)",
                          (unsigned long)sos_packet.counter,
-                         i + 1, SOS_BURST_COUNT);
+                         attempt + 1, SOS_MAX_RETRIES,
+                         ok ? "OK" : "pending");
             } else {
                 ESP_LOGE(TAG, "SOS send error: %s", esp_err_to_name(err));
             }
 
-            vTaskDelay(pdMS_TO_TICKS(SOS_BURST_GAP_MS));
+            if (ok) {
+                acked = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(SOS_RETRY_GAP_MS));
         }
+
+        if (!acked) {
+            ESP_LOGE(TAG, "SOS not acknowledged after %d attempts; backup flag remains latched",
+                     SOS_MAX_RETRIES);
+        }
+
+        wait_button_release(SOS_BUTTON_PIN);
     }
 }
+
+/* ------------------------------------------------------------------------- */
+/* I2C & MPU-6050                                                            */
+/* ------------------------------------------------------------------------- */
 
 static esp_err_t i2c_master_init(void)
 {
@@ -453,7 +562,6 @@ static esp_err_t i2c_master_init(void)
 
 static esp_err_t mpu6050_init_sensor(void)
 {
-    /* Wake the MPU6050. */
     uint8_t wake_data[2] = { MPU6050_REG_PWR_MGMT_1, 0x00 };
     esp_err_t err = i2c_master_write_to_device(
         I2C_MASTER_NUM, MPU6050_ADDR, wake_data, sizeof(wake_data),
@@ -463,7 +571,6 @@ static esp_err_t mpu6050_init_sensor(void)
         return err;
     }
 
-    /* Set accelerometer full-scale range to +/-2g. */
     uint8_t accel_config[2] = { 0x1C, 0x00 };
     return i2c_master_write_to_device(
         I2C_MASTER_NUM, MPU6050_ADDR, accel_config,
@@ -477,14 +584,10 @@ static void sw160_gpio_init(void)
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_ENABLE,
-        .intr_type = GPIO_INTR_POSEDGE  // Match SW_160_main: rising-edge interrupt
+        .intr_type = GPIO_INTR_POSEDGE
     };
     ESP_ERROR_CHECK(gpio_config(&io_conf));
 
-    /*
-     * Install the GPIO interrupt service and attach the SW160 ISR.
-     * The ISR latches an event even if the pulse ends before the next packet.
-     */
     esp_err_t isr_err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
     if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
         ESP_ERROR_CHECK(isr_err);
@@ -497,7 +600,6 @@ static void sw160_gpio_init(void)
              VIBRATION_SENSOR_PIN);
 }
 
-/* Button connects GPIO18 to GND; internal pull-up keeps it HIGH when idle. */
 static void recalibrate_button_init(void)
 {
     gpio_config_t button_conf = {
@@ -509,15 +611,13 @@ static void recalibrate_button_init(void)
     };
     ESP_ERROR_CHECK(gpio_config(&button_conf));
 
-    /* The GPIO ISR service was installed by sw160_gpio_init(). */
     ESP_ERROR_CHECK(gpio_isr_handler_add(
         RECALIBRATE_BUTTON_PIN, recalibrate_button_isr_handler, NULL));
 
-    ESP_LOGI(TAG, "Recalibration button enabled on GPIO %d (press to recalibrate)",
-             RECALIBRATE_BUTTON_PIN);
+    ESP_LOGI(TAG, "Recalibration button enabled on GPIO %d (hold %d ms to recalibrate)",
+             RECALIBRATE_BUTTON_PIN, RECAL_HOLD_MS);
 }
 
-/* SOS button connects GPIO19 to GND; internal pull-up keeps it HIGH when idle. */
 static void sos_button_init(void)
 {
     gpio_config_t sos_conf = {
@@ -529,11 +629,11 @@ static void sos_button_init(void)
     };
     ESP_ERROR_CHECK(gpio_config(&sos_conf));
 
-    /* The GPIO ISR service was installed by sw160_gpio_init(). */
     ESP_ERROR_CHECK(gpio_isr_handler_add(
         SOS_BUTTON_PIN, sos_button_isr_handler, NULL));
 
-    ESP_LOGI(TAG, "SOS button enabled on GPIO %d", SOS_BUTTON_PIN);
+    ESP_LOGI(TAG, "SOS button enabled on GPIO %d (hold %d ms to trigger)",
+             SOS_BUTTON_PIN, SOS_HOLD_MS);
 }
 
 static bool read_accel(float *ax, float *ay, float *az)
@@ -553,19 +653,12 @@ static bool read_accel(float *ax, float *ay, float *az)
     int16_t raw_y = (int16_t)(((uint16_t)data[2] << 8) | data[3]);
     int16_t raw_z = (int16_t)(((uint16_t)data[4] << 8) | data[5]);
 
-    /* +/-2g range: 16384 LSB/g. */
     *ax = (float)raw_x / 16384.0f;
     *ay = (float)raw_y / 16384.0f;
     *az = (float)raw_z / 16384.0f;
     return true;
 }
 
-/*
- * Measure one 1-second window:
- * - Average pitch and roll.
- * - Remove the mean acceleration magnitude.
- * - Calculate vibration RMS and peak from the remaining variation.
- */
 static bool measure_window(float *roll, float *pitch,
                            float *rms, float *peak)
 {
@@ -579,6 +672,10 @@ static bool measure_window(float *roll, float *pitch,
 
     for (int i = 0; i < WINDOW_SAMPLES; i++) {
         float ax, ay, az;
+
+        if ((i % 25) == 0) {
+            esp_task_wdt_reset();
+        }
 
         if (!read_accel(&ax, &ay, &az)) {
             return false;
@@ -616,7 +713,6 @@ static bool measure_window(float *roll, float *pitch,
     return true;
 }
 
-/* Sensor must remain still in its installed position during calibration. */
 static bool calibrate_tilt(float *base_roll, float *base_pitch)
 {
     float roll_sum = 0.0f;
@@ -628,6 +724,7 @@ static bool calibrate_tilt(float *base_roll, float *base_pitch)
 
     for (int i = 0; i < CAL_WINDOWS; i++) {
         float roll, pitch, rms, peak;
+        esp_task_wdt_reset();
 
         if (measure_window(&roll, &pitch, &rms, &peak)) {
             roll_sum += roll;
@@ -667,7 +764,9 @@ static void espnow_init(void)
         ESP_ERROR_CHECK(esp_now_add_peer(&peer_info));
     }
 
-    ESP_LOGI(TAG, "ESP-NOW peer configured on channel %d", WIFI_CHANNEL);
+    ESP_LOGI(TAG, "ESP-NOW peer %02X:%02X:%02X:%02X:%02X:%02X configured on channel %d",
+             receiver_mac[0], receiver_mac[1], receiver_mac[2],
+             receiver_mac[3], receiver_mac[4], receiver_mac[5], WIFI_CHANNEL);
 }
 
 void app_main(void)
@@ -679,6 +778,15 @@ void app_main(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+
+    parse_gateway_mac_config();
+
+    espnow_tx_mux = xSemaphoreCreateMutex();
+    tx_ack_sem    = xSemaphoreCreateBinary();
+    if (espnow_tx_mux == NULL || tx_ack_sem == NULL) {
+        ESP_LOGE(TAG, "Failed to create RTOS primitives");
+        return;
+    }
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -694,23 +802,18 @@ void app_main(void)
              sender_mac[0], sender_mac[1], sender_mac[2],
              sender_mac[3], sender_mac[4], sender_mac[5]);
 
-    ESP_ERROR_CHECK(i2c_master_init());
-    ESP_ERROR_CHECK(mpu6050_init_sensor());
     sw160_gpio_init();
     recalibrate_button_init();
     buzzer_init();
-
-    ESP_LOGI(TAG, "MPU6050 initialized; SW160 interrupt detection configured");
-
     espnow_init();
 
-    /* Seed the "latest reading" so an early SOS still has a valid MAC/battery. */
+    /* Seed the "latest reading" so an early SOS still has valid MAC/battery. */
     memcpy(latest_packet.mac_address, sender_mac, sizeof(sender_mac));
     latest_packet.battery_voltage = PLACEHOLDER_BATTERY_VOLTAGE;
     latest_packet.battery_percentage = PLACEHOLDER_BATTERY_PERCENTAGE;
 
-    /* Start the SOS task BEFORE enabling the button interrupt, and before the
-     * blocking 5 s calibration, so SOS works at any time after boot. */
+    twdt_init_and_subscribe_current();
+
     BaseType_t task_ok = xTaskCreate(sos_task, "sos_task", 4096, NULL,
                                      configMAX_PRIORITIES - 2, &sos_task_handle);
     if (task_ok != pdPASS) {
@@ -719,65 +822,101 @@ void app_main(void)
     }
     sos_button_init();
 
+    ESP_ERROR_CHECK(i2c_master_init());
+
+    bool mpu_healthy = false;
+    for (int attempt = 1; attempt <= MPU6050_BOOT_RETRIES; attempt++) {
+        esp_task_wdt_reset();
+        esp_err_t mpu_err = mpu6050_init_sensor();
+        if (mpu_err == ESP_OK) {
+            mpu_healthy = true;
+            break;
+        }
+        ESP_LOGW(TAG, "MPU6050 init attempt %d/%d failed (%s); retrying...",
+                 attempt, MPU6050_BOOT_RETRIES, esp_err_to_name(mpu_err));
+        delay_ms_feeding_wdt(500);
+    }
+
     float base_roll = 0.0f;
     float base_pitch = 0.0f;
+    bool calibrated = false;
 
-    if (!calibrate_tilt(&base_roll, &base_pitch)) {
-        ESP_LOGE(TAG, "Stopping: tilt baseline calibration failed");
-        return;
+    if (mpu_healthy) {
+        calibrated = calibrate_tilt(&base_roll, &base_pitch);
+        if (!calibrated) {
+            ESP_LOGE(TAG, "Startup calibration failed; continuing in fault-tolerant mode");
+            mpu_healthy = false;
+        }
+    } else {
+        ESP_LOGE(TAG, "MPU6050 unavailable at startup; continuing with status/SOS packets");
     }
 
     payload_t packet = {0};
     memcpy(packet.mac_address, sender_mac, sizeof(sender_mac));
-
     packet.battery_voltage = PLACEHOLDER_BATTERY_VOLTAGE;
     packet.battery_percentage = PLACEHOLDER_BATTERY_PERCENTAGE;
 
-    ESP_LOGI(TAG, "Sensor node ready. Normal interval: %d s; fast interval: %d s "
-             "(from Watch level until the server resumes normal).",
+    ESP_LOGI(TAG, "Sensor node ready. Normal interval: %d s; fast interval: %d s.",
              SEND_INTERVAL_NORMAL_MS / 1000, SEND_INTERVAL_FAST_MS / 1000);
 
     level_t tilt_lvl = LVL_NORMAL;
     level_t vib_lvl = LVL_NORMAL;
-    level_t resume_level = LVL_NORMAL;   /* level at the last RESUME_NORMAL */
+    level_t resume_level = LVL_NORMAL;
 
     while (1) {
-        float roll, pitch, vibration_rms, vibration_peak;
+        esp_task_wdt_reset();
 
-        if (measure_window(&roll, &pitch, &vibration_rms, &vibration_peak)) {
-            if (take_recalibrate_request()) {
-                ESP_LOGW(TAG, "Recalibration button pressed.");
-                ESP_LOGW(TAG, "Hold the sensor at the new starting position and keep it still.");
+        /* Recover MPU6050 / baseline if a previous fault occurred. */
+        if (!mpu_healthy) {
+            if (mpu6050_init_sensor() == ESP_OK) {
+                mpu_healthy = true;
+                ESP_LOGI(TAG, "MPU6050 recovered");
+                if (!calibrated) {
+                    calibrated = calibrate_tilt(&base_roll, &base_pitch);
+                }
+            }
+        }
 
-                if (calibrate_tilt(&base_roll, &base_pitch)) {
-                    ESP_LOGI(TAG, "New reference position set. Pitch=%.2f deg, Roll=%.2f deg",
+        if ((take_recalibrate_request() || gpio_get_level(RECALIBRATE_BUTTON_PIN) == 0)) {
+            if (confirm_button_hold(RECALIBRATE_BUTTON_PIN, RECAL_HOLD_MS)) {
+                ESP_LOGW(TAG, "Recalibration confirmed (%d ms hold). Keep sensor still.",
+                         RECAL_HOLD_MS);
+                float new_roll = base_roll;
+                float new_pitch = base_pitch;
+                if (mpu_healthy && calibrate_tilt(&new_roll, &new_pitch)) {
+                    base_roll = new_roll;
+                    base_pitch = new_pitch;
+                    calibrated = true;
+                    reset_packet_counter();
+                    ESP_LOGI(TAG, "New reference position set (counter reset to 0). Pitch=%.2f deg, Roll=%.2f deg",
                              base_pitch, base_roll);
                 } else {
                     ESP_LOGE(TAG, "Recalibration failed; previous reference position retained.");
                 }
-
-                /* Discard this pre-calibration measurement; next window uses the new baseline. */
+                wait_button_release(RECALIBRATE_BUTTON_PIN);
+                take_recalibrate_request();
                 continue;
+            } else {
+                ESP_LOGI(TAG, "Recalibration ignored (hold for %d ms)", RECAL_HOLD_MS);
+                take_recalibrate_request();
             }
+        }
 
-            /* tiltX is pitch; tiltY is roll, both relative to the latest calibrated baseline. */
+        float roll = 0.0f, pitch = 0.0f, vibration_rms = 0.0f, vibration_peak = 0.0f;
+        bool window_ok = mpu_healthy && calibrated &&
+                         measure_window(&roll, &pitch, &vibration_rms, &vibration_peak);
+
+        if (window_ok) {
             packet.tiltX = pitch - base_pitch;
             packet.tiltY = roll - base_roll;
             packet.vibration_magnitude = vibration_rms;
 
-            /* Danger level = worse of the tilt level and the vibration (RMS) level. */
             tilt_lvl = classify_level(fmaxf(fabsf(packet.tiltX), fabsf(packet.tiltY)),
                                       TILT_THRESHOLDS_DEG, TILT_HYSTERESIS_DEG, tilt_lvl);
             vib_lvl = classify_level(vibration_rms,
                                      VIB_THRESHOLDS_G, VIB_HYSTERESIS_G, vib_lvl);
             level_t danger = (tilt_lvl > vib_lvl) ? tilt_lvl : vib_lvl;
 
-            /*
-             * Fast mode is latched when the level reaches Watch or higher and is
-             * released only by the server's RESUME_NORMAL command. After a resume,
-             * fast mode re-latches only if the level rises above the level it had
-             * at that moment (resume_level), so a node sitting at Watch can resume.
-             */
             if (take_resume_request()) {
                 fast_mode = false;
                 resume_level = danger;
@@ -793,67 +932,65 @@ void app_main(void)
                          LEVEL_NAMES[danger], SEND_INTERVAL_FAST_MS / 1000);
             }
             current_danger_level = (uint8_t)danger;
-
-            /*
-             * Report whether the SW160 generated at least one rising edge
-             * since the previous ESP-NOW packet. Short pulses are not missed.
-             */
-            packet.vibration_detected = sw160_take_event();
-
-            /*
-             * Backup path: if an SOS press happened since the last regular
-             * packet, flag it here too in case the immediate burst was lost.
-             * The gateway should treat repeated SOS flags as one incident.
-             */
-            packet.sos_active = sos_take_event();
-
-            packet.battery_voltage = PLACEHOLDER_BATTERY_VOLTAGE;
-            packet.battery_percentage = PLACEHOLDER_BATTERY_PERCENTAGE;
-            packet.counter = next_packet_counter();
-            fill_status_fields(&packet);
-
-            /* Share the latest reading (SOS flag cleared) for the SOS task. */
-            portENTER_CRITICAL(&sw160_mux);
-            latest_packet = packet;
-            latest_packet.sos_active = false;
-            portEXIT_CRITICAL(&sw160_mux);
-
-            esp_err_t send_err = esp_now_send(
-                receiver_mac, (const uint8_t *)&packet, sizeof(packet));
-
-            if (send_err == ESP_OK) {
-                ESP_LOGI(TAG,
-                         "TX #%lu | Pitch:%+.2f deg | Roll:%+.2f deg | "
-                         "Vib RMS:%.4f g | Peak:%.4f g | SW160:%s | "
-                         "SOS:%s | Battery:%.2f V, %.1f%% | "
-                         "Level:%s | Mode:%s | Buzzer:%s",
-                         (unsigned long)packet.counter,
-                         packet.tiltX,
-                         packet.tiltY,
-                         packet.vibration_magnitude,
-                         vibration_peak,
-                         packet.vibration_detected ? "DETECTED" : "clear",
-                         packet.sos_active ? "ACTIVE" : "no",
-                         packet.battery_voltage,
-                         packet.battery_percentage,
-                         LEVEL_NAMES[packet.danger_level],
-                         packet.fast_mode ? "FAST 2s" : "normal 5s",
-                         packet.buzzer_on ? "ON" : "off");
-            } else {
-                ESP_LOGE(TAG, "ESP-NOW send error: %s",
-                         esp_err_to_name(send_err));
-            }
         } else {
-            ESP_LOGW(TAG, "MPU6050 measurement failed; packet not sent");
+            if (mpu_healthy) {
+                ESP_LOGW(TAG, "MPU6050 measurement failed; sending status packet");
+                mpu_healthy = false;
+            }
+            packet.tiltX = 0.0f;
+            packet.tiltY = 0.0f;
+            packet.vibration_magnitude = 0.0f;
+            if (take_resume_request()) {
+                fast_mode = false;
+                resume_level = (level_t)current_danger_level;
+            }
         }
 
-        /*
-         * A measurement window is approximately 1 second.
-         * Waiting the rest of the interval gives approximately 5 seconds
-         * between packets normally, or 2 seconds in fast mode.
-         */
+        packet.vibration_detected = sw160_take_event();
+        packet.sos_active = sos_take_event();
+        packet.battery_voltage = PLACEHOLDER_BATTERY_VOLTAGE;
+        packet.battery_percentage = PLACEHOLDER_BATTERY_PERCENTAGE;
+        packet.counter = next_packet_counter();
+        fill_status_fields(&packet);
+
+        portENTER_CRITICAL(&sw160_mux);
+        latest_packet = packet;
+        latest_packet.sos_active = false;
+        portEXIT_CRITICAL(&sw160_mux);
+
+        xSemaphoreTake(espnow_tx_mux, portMAX_DELAY);
+        esp_err_t send_err = esp_now_send(
+            receiver_mac, (const uint8_t *)&packet, sizeof(packet));
+        xSemaphoreGive(espnow_tx_mux);
+
+        if (send_err == ESP_OK) {
+            ESP_LOGI(TAG,
+                     "TX #%lu | Pitch:%+.2f deg | Roll:%+.2f deg | "
+                     "Vib RMS:%.4f g | Peak:%.4f g | SW160:%s | "
+                     "SOS:%s | Battery:%.2f V, %.1f%% | "
+                     "Level:%s | Mode:%s | Buzzer:%s | MPU:%s",
+                     (unsigned long)packet.counter,
+                     packet.tiltX,
+                     packet.tiltY,
+                     packet.vibration_magnitude,
+                     vibration_peak,
+                     packet.vibration_detected ? "DETECTED" : "clear",
+                     packet.sos_active ? "ACTIVE" : "no",
+                     packet.battery_voltage,
+                     packet.battery_percentage,
+                     LEVEL_NAMES[packet.danger_level],
+                     packet.fast_mode ? "FAST 2s" : "normal 5s",
+                     packet.buzzer_on ? "ON" : "off",
+                     window_ok ? "ok" : "FAULT");
+        } else {
+            ESP_LOGE(TAG, "ESP-NOW send error: %s",
+                     esp_err_to_name(send_err));
+        }
+
         const uint32_t interval_ms = fast_mode ? SEND_INTERVAL_FAST_MS
                                                : SEND_INTERVAL_NORMAL_MS;
-        vTaskDelay(pdMS_TO_TICKS(interval_ms - MEASUREMENT_WINDOW_MS));
+        const uint32_t wait_ms = window_ok ? (interval_ms - MEASUREMENT_WINDOW_MS)
+                                           : interval_ms;
+        delay_ms_feeding_wdt(wait_ms);
     }
 }

@@ -33,6 +33,7 @@ def ensure_sos_incident(
     gateway: Gateway,
     report: WorkerReport,
     now: Optional[datetime.datetime] = None,
+    include_telegram: bool = True,
 ) -> Optional[Incident]:
     """Ensures an open SOS incident exists and is linked to the report for placed nodes.
 
@@ -80,6 +81,7 @@ def ensure_sos_incident(
                 siren=SOS_INCIDENT_SIREN,
                 source="sos",
                 now=now,
+                include_telegram=include_telegram,
             )
             db.flush()
             report.incident_id = inc.id
@@ -113,6 +115,7 @@ def handle_device_sos(
     node: Node,
     gateway: Gateway,
     now: Optional[datetime.datetime] = None,
+    include_telegram: bool = True,
 ) -> Tuple[WorkerReport, bool]:
     """Processes a device SOS hardware signal for a node.
 
@@ -151,7 +154,7 @@ def handle_device_sos(
     if is_unresolved and (now - newest.last_signal_at).total_seconds() <= float(SOS_MERGE_WINDOW_S):
         newest.repeat_count += 1
         newest.last_signal_at = now
-        ensure_sos_incident(db, node, gateway, newest, now)
+        ensure_sos_incident(db, node, gateway, newest, now, include_telegram=include_telegram)
         db.flush()
         return newest, False
 
@@ -178,7 +181,7 @@ def handle_device_sos(
             )
             newest.repeat_count += 1
             newest.last_signal_at = now
-            ensure_sos_incident(db, node, gateway, newest, now)
+            ensure_sos_incident(db, node, gateway, newest, now, include_telegram=include_telegram)
             db.flush()
             return newest, False
 
@@ -209,7 +212,7 @@ def handle_device_sos(
     db.flush()
 
     # 7. Ensure open SOS incident for placed nodes
-    ensure_sos_incident(db, node, gateway, report, now)
+    ensure_sos_incident(db, node, gateway, report, now, include_telegram=include_telegram)
     db.flush()
 
     # 8. Record audit log
@@ -236,11 +239,13 @@ def handle_device_sos(
         ref_id=report.id,
         message_args={
             "mine_name": mine.name,
+            "tunnel_id": tunnel_id,
             "tunnel_name": node.tunnel.name if (node_placed and node.tunnel) else None,
             "node_label": f"node {node.node_no} ({gateway.name})" if not node_placed else f"node {node.node_no}",
             "incident_id": report.incident_id,
         },
         now=now,
+        include_telegram=include_telegram,
     )
 
     return report, True

@@ -26,6 +26,9 @@ from app.models.mine_contact import MineContact
 from app.models.mine_production import MineProduction
 from app.models.notification_settings import NotificationSettings
 from app.models.notification_log import NotificationLog
+from app.models.user_notification_settings import UserNotificationSettings
+from app.models.user_tunnel import UserTunnel
+from app.models.hazard_event import HazardEvent
 
 __all__ = [
     "Base",
@@ -35,6 +38,9 @@ __all__ = [
     "Tunnel",
     "User",
     "UserMine",
+    "UserTunnel",
+    "UserNotificationSettings",
+    "HazardEvent",
     "Gateway",
     "Node",
     "Reading",

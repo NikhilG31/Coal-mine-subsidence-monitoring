@@ -25,7 +25,11 @@ from app.security.dependencies import (
 )
 from app.security.roles import SUPERIOR_ROLES
 from app.services import clock
-from app.services.node_command_service import create_command
+from app.services.node_command_service import (
+    WITHHELD_HTTP_DETAIL,
+    create_command,
+    is_gateway_commands_withheld,
+)
 from app.services.node_placement import is_placed
 
 router = APIRouter(prefix="/api/nodes", tags=["node_commands"])
@@ -80,13 +84,15 @@ def dispatch_command(
     db.commit()
     db.refresh(cmd_obj)
 
+    withheld = is_gateway_commands_withheld(node.gateway_id)
     return NodeCommandResponse(
         id=cmd_obj.id,
         node_id=node.id,
         cmd=cmd_obj.cmd,
         seq=cmd_obj.seq,
         expires_at=cmd_obj.expires_at.astimezone(datetime.timezone.utc).isoformat(),
-        status="pending",
+        status="withheld" if withheld else "pending",
+        status_detail=WITHHELD_HTTP_DETAIL if withheld else None,
     )
 
 
@@ -111,13 +117,18 @@ def list_node_commands(
 
     items = []
     ttl_delta = datetime.timedelta(seconds=COMMAND_TTL_S)
+    withheld_gw = is_gateway_commands_withheld(node.gateway_id)
     for c in commands:
+        c_detail = None
         if c.acked_at is not None:
             c_status = "acked"
         elif c.expires_at < (c.created_at + ttl_delta):
             c_status = "superseded"
         elif c.expires_at <= now:
             c_status = "expired"
+        elif withheld_gw:
+            c_status = "withheld"
+            c_detail = WITHHELD_HTTP_DETAIL
         else:
             c_status = "pending"
 
@@ -131,6 +142,7 @@ def list_node_commands(
                 expires_at=c.expires_at.astimezone(datetime.timezone.utc).isoformat(),
                 acked_at=c.acked_at.astimezone(datetime.timezone.utc).isoformat() if c.acked_at else None,
                 status=c_status,
+                status_detail=c_detail,
             )
         )
 

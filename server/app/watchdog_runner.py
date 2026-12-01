@@ -55,8 +55,13 @@ class WatchdogRunner:
         self.siren_lock_key = siren_lock_key
         self.notification_lock_key = notification_lock_key
         self.stop_event = threading.Event()
+        self.notify_event = threading.Event()
         self.thread: Optional[threading.Thread] = None
         self.started_at: Optional[float] = None
+
+    def wake_notifications(self) -> None:
+        """Signals the background loop to run a notification dispatch cycle immediately."""
+        self.notify_event.set()
 
     def in_grace_period(self) -> bool:
         """Returns True if the startup grace period is currently active."""
@@ -227,8 +232,9 @@ class WatchdogRunner:
         while not self.stop_event.is_set():
             now_mono = time.monotonic()
 
-            # Notification runner executes every 5s, independent of node offline grace period
-            if now_mono - last_notification >= self.notification_interval_s:
+            # Notification runner executes every 5s or immediately when woken after hazard ingest
+            if self.notify_event.is_set() or (now_mono - last_notification >= self.notification_interval_s):
+                self.notify_event.clear()
                 try:
                     self.run_notification_once()
                 except Exception as exc:
@@ -260,8 +266,8 @@ class WatchdogRunner:
                         logger.exception("Unexpected error in flag cycle execution: %s", exc)
                     last_flag = now_mono
 
-            # Wait in small 0.5s slices or until stop_event is set
-            self.stop_event.wait(timeout=0.5)
+            # Sleep up to 0.5s, waking immediately on wake_notifications() or stop()
+            self.notify_event.wait(timeout=0.5)
 
         logger.info("Watchdog runner daemon thread stopped.")
 
@@ -283,6 +289,7 @@ class WatchdogRunner:
     def stop(self) -> None:
         """Signals the daemon thread to stop and waits for it to exit."""
         self.stop_event.set()
+        self.notify_event.set()
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=2.0)
             self.thread = None

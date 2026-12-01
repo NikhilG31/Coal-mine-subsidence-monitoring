@@ -37,8 +37,10 @@ from app.models.notification_settings import NotificationSettings
 from app.models.reading import Reading
 from app.models.tunnel import Tunnel
 from app.models.user import User, UserMine
+from app.models.user_notification_settings import UserNotificationSettings
 from app.models.worker_profile import WorkerProfile
 from app.models.worker_report import WorkerReport
+from app.security.crypto import encrypt_secret, mask_bot_token
 from app.security.passwords import hash_password
 from app.security.rate_limit import clear_all_rate_limits
 from app.security.roles import ROLE_ENGINEER, ROLE_FOREMAN, ROLE_MANAGER, ROLE_MINER, ROLE_SAFETY_OFFICER
@@ -64,7 +66,7 @@ from app.services.watchdog_service import run_watchdog_cycle
 from app.services.webhook_guard import validate_webhook_url
 from app.watchdog_runner import runner as watchdog_runner
 
-FAKE_TELEGRAM_TOKEN = "123456:TEST-TOKEN-BOT"
+FAKE_TELEGRAM_TOKEN = "12345678:TEST-TOKEN-BOT-1234567890"
 FAKE_TWILIO_SID = "AC00000000000000000000000000000000"
 FAKE_TWILIO_AUTH = "TEST-AUTH-TOKEN-1234567890123456"
 FAKE_TWILIO_FROM = "+00000000000"
@@ -72,6 +74,19 @@ FAKE_WEBHOOK_SECRET = "test-secret-key-at-least-32-chars-long!"
 FAKE_DEST_TELEGRAM = "987654321"
 FAKE_DEST_WHATSAPP = "+10000000001"
 FAKE_DEST_WEBHOOK = "https://webhook.test.domain/alerts"
+
+
+def _add_user_telegram(db: Session, user_id: int, chat_id: str = FAKE_DEST_TELEGRAM) -> None:
+    """Saves an encrypted per-user Telegram configuration for a test user."""
+    db.add(
+        UserNotificationSettings(
+            user_id=user_id,
+            telegram_bot_token_enc=encrypt_secret(FAKE_TELEGRAM_TOKEN),
+            telegram_bot_token_masked=mask_bot_token(FAKE_TELEGRAM_TOKEN),
+            telegram_chat_id=chat_id,
+            telegram_enabled=True,
+        )
+    )
 
 
 def _create_env(db: Session) -> Dict[str, Any]:
@@ -155,12 +170,10 @@ def _login(client: TestClient, user_id: int):
 @pytest.fixture
 def mock_credentials(monkeypatch):
     """Sets fake notification credentials in config module."""
-    monkeypatch.setattr("app.config.TELEGRAM_BOT_TOKEN", FAKE_TELEGRAM_TOKEN)
     monkeypatch.setattr("app.config.TWILIO_ACCOUNT_SID", FAKE_TWILIO_SID)
     monkeypatch.setattr("app.config.TWILIO_AUTH_TOKEN", FAKE_TWILIO_AUTH)
     monkeypatch.setattr("app.config.TWILIO_WHATSAPP_FROM", FAKE_TWILIO_FROM)
     monkeypatch.setattr("app.config.WEBHOOK_SIGNING_SECRET", FAKE_WEBHOOK_SECRET)
-    monkeypatch.setattr("app.services.notification_channels.TELEGRAM_BOT_TOKEN", FAKE_TELEGRAM_TOKEN)
     monkeypatch.setattr("app.services.notification_channels.TWILIO_ACCOUNT_SID", FAKE_TWILIO_SID)
     monkeypatch.setattr("app.services.notification_channels.TWILIO_AUTH_TOKEN", FAKE_TWILIO_AUTH)
     monkeypatch.setattr("app.services.notification_channels.TWILIO_WHATSAPP_FROM", FAKE_TWILIO_FROM)
@@ -183,11 +196,9 @@ def test_outbox_atomicity_and_dedupe(db, mock_credentials, freeze_clock):
     t0 = datetime.datetime(2030, 5, 1, 10, 0, tzinfo=datetime.timezone.utc)
     freeze_clock(t0)
 
-    # Enable all 3 channels in mine settings
+    # Enable WhatsApp + Webhook in mine settings and per-user Telegram for Manager
     settings = NotificationSettings(
         mine_id=mine.id,
-        telegram_enabled=True,
-        telegram_chat_id=FAKE_DEST_TELEGRAM,
         whatsapp_enabled=True,
         whatsapp_to=FAKE_DEST_WHATSAPP,
         webhook_enabled=True,
@@ -196,6 +207,7 @@ def test_outbox_atomicity_and_dedupe(db, mock_credentials, freeze_clock):
         on_incident_close=False,
     )
     db.add(settings)
+    _add_user_telegram(db, env["users"][ROLE_MANAGER].id)
     db.commit()
 
     # 1. Rolled back transaction leaves NO rows
@@ -223,7 +235,7 @@ def test_outbox_atomicity_and_dedupe(db, mock_credentials, freeze_clock):
         assert r.status == "pending"
         assert r.attempts == 0
         assert r.sent_at is None
-        assert r.dedupe_key == f"incident_open:incident:{inc.id}"
+        assert r.dedupe_key.startswith(f"incident_open:incident:{inc.id}")
 
     # 3. Repeat call with same dedupe_key produces NO duplicate rows
     new_ids = enqueue(db, mine.id, "incident_open", "incident", inc.id, {"mine_name": mine.name}, t0)
@@ -237,18 +249,19 @@ def test_outbox_atomicity_and_dedupe(db, mock_credentials, freeze_clock):
     assert db.query(NotificationLog).filter(NotificationLog.event == "incident_close").count() == 0
 
 
-def test_unconfigured_enabled_channel_creates_skipped_row(db, freeze_clock):
+def test_unconfigured_enabled_channel_creates_skipped_row(db, freeze_clock, monkeypatch):
     """B2, B6: An enabled channel without server credentials creates a row with status 'skipped'."""
     env = _create_env(db)
     mine = env["mine"]
     t0 = datetime.datetime(2030, 5, 1, 10, 0, tzinfo=datetime.timezone.utc)
     freeze_clock(t0)
 
-    # All credentials missing
+    # All server credentials missing
+    monkeypatch.setattr("app.config.WEBHOOK_SIGNING_SECRET", None)
     settings = NotificationSettings(
         mine_id=mine.id,
-        telegram_enabled=True,
-        telegram_chat_id=FAKE_DEST_TELEGRAM,
+        webhook_enabled=True,
+        webhook_url=FAKE_DEST_WEBHOOK,
         on_incident_open=True,
     )
     db.add(settings)
@@ -283,10 +296,9 @@ def test_enqueue_failure_isolation(client, db, freeze_clock, caplog):
     """B0, B6: Injected exception in enqueue logs ERROR, does not raise, and leaves ingest/incident intact."""
     env = _create_env(db)
     mine, gw, node = env["mine"], env["gw"], env["node"]
+    _add_user_telegram(db, env["users"][ROLE_MANAGER].id)
     settings = NotificationSettings(
         mine_id=mine.id,
-        telegram_enabled=True,
-        telegram_chat_id=FAKE_DEST_TELEGRAM,
         on_sos=True,
     )
     db.add(settings)
@@ -321,10 +333,9 @@ def test_hooks_firing_matrix(db, mock_credentials, freeze_clock):
     t0 = datetime.datetime(2030, 5, 1, 10, 0, tzinfo=datetime.timezone.utc)
     freeze_clock(t0)
 
+    _add_user_telegram(db, env["users"][ROLE_MANAGER].id)
     settings = NotificationSettings(
         mine_id=mine.id,
-        telegram_enabled=True,
-        telegram_chat_id=FAKE_DEST_TELEGRAM,
         on_incident_open=True,
         on_incident_close=True,
         on_sos=True,
@@ -390,10 +401,9 @@ def test_delivery_lifecycle_and_sanitization(db, mock_credentials, freeze_clock,
     t0 = datetime.datetime(2030, 5, 1, 10, 0, tzinfo=datetime.timezone.utc)
     freeze_clock(t0)
 
+    _add_user_telegram(db, env["users"][ROLE_MANAGER].id)
     settings = NotificationSettings(
         mine_id=mine.id,
-        telegram_enabled=True,
-        telegram_chat_id=FAKE_DEST_TELEGRAM,
     )
     db.add(settings)
     db.commit()
@@ -447,7 +457,7 @@ def test_delivery_lifecycle_and_sanitization(db, mock_credentials, freeze_clock,
     db.refresh(row)
     assert row.status == "failed"
     assert row.attempts == 3
-    assert row.result == "HTTP 400"
+    assert row.result.startswith("HTTP 400")
     assert row.sent_at is None
 
     # Verify no tokens or sensitive URLs in result or logs
@@ -465,7 +475,8 @@ def test_telegram_429_retried(db, mock_credentials, freeze_clock):
     t0 = datetime.datetime(2030, 5, 1, 10, 0, tzinfo=datetime.timezone.utc)
     freeze_clock(t0)
 
-    settings = NotificationSettings(mine_id=mine.id, telegram_enabled=True, telegram_chat_id=FAKE_DEST_TELEGRAM)
+    _add_user_telegram(db, env["users"][ROLE_MANAGER].id)
+    settings = NotificationSettings(mine_id=mine.id)
     db.add(settings)
     db.commit()
 
@@ -479,7 +490,7 @@ def test_telegram_429_retried(db, mock_credentials, freeze_clock):
     assert counts["retried"] == 1
     row = db.query(NotificationLog).filter(NotificationLog.id == row_ids[0]).first()
     assert row.status == "pending"
-    assert row.result == "HTTP 429"
+    assert row.result.startswith("HTTP 429")
 
 
 def test_redirect_rejected(db, mock_credentials, freeze_clock):
@@ -522,11 +533,8 @@ def test_concurrent_worker_skip_locked(db, mock_credentials, freeze_clock):
     t0 = datetime.datetime(2030, 5, 1, 10, 0, tzinfo=datetime.timezone.utc)
     freeze_clock(t0)
 
-    settings = NotificationSettings(
-        mine_id=mine.id,
-        telegram_enabled=True,
-        telegram_chat_id=FAKE_DEST_TELEGRAM,
-    )
+    _add_user_telegram(db, env["users"][ROLE_MANAGER].id)
+    settings = NotificationSettings(mine_id=mine.id)
     db.add(settings)
     db.commit()
 
@@ -754,7 +762,9 @@ def test_notification_settings_routes_and_rbac(client, db, mock_credentials):
 
 
 def test_test_endpoint_rate_limit_and_per_minute_dedupe(client, db, mock_credentials, freeze_clock):
-    """B4, B6: Manager test endpoint rate limited to 5/hr with 429 Retry-After, and per-minute dedupe."""
+    """B4, B6: Manager test endpoint rate limited at NOTIFY_TEST_MAX/hr with 429 Retry-After, and per-minute dedupe."""
+    from app.security.rate_limit import NOTIFY_TEST_MAX
+
     env = _create_env(db)
     mine = env["mine"]
     mgr = env["users"][ROLE_MANAGER]
@@ -764,8 +774,9 @@ def test_test_endpoint_rate_limit_and_per_minute_dedupe(client, db, mock_credent
     t0 = datetime.datetime(2030, 5, 1, 10, 0, tzinfo=datetime.timezone.utc)
     freeze_clock(t0)
 
-    # Enable telegram
-    db.add(NotificationSettings(mine_id=mine.id, telegram_enabled=True, telegram_chat_id=FAKE_DEST_TELEGRAM))
+    # Enable per-user telegram for manager
+    _add_user_telegram(db, mgr.id)
+    db.add(NotificationSettings(mine_id=mine.id))
     db.commit()
 
     # First test trigger -> 200
@@ -778,24 +789,25 @@ def test_test_endpoint_rate_limit_and_per_minute_dedupe(client, db, mock_credent
     assert r2.status_code == 200
     assert len(r2.json()["ids"]) == 0  # deduplicated
 
-    # Trigger remaining 3 attempts (up to 5 total)
-    for _ in range(3):
+    # Trigger remaining attempts up to NOTIFY_TEST_MAX total
+    for _ in range(max(0, NOTIFY_TEST_MAX - 2)):
         client.post(f"/api/mines/{mine.id}/notification-settings/test")
 
-    # 6th attempt within the hour returns 429 with Retry-After
+    # Next attempt within the hour returns 429 with Retry-After
     r_exceeded = client.post(f"/api/mines/{mine.id}/notification-settings/test")
     assert r_exceeded.status_code == 429
     assert "Retry-After" in r_exceeded.headers
 
 
-def test_old_stub_routes_return_404(client, db):
-    """B4, B6: Old notification stub routes have been completely removed."""
+def test_per_user_telegram_routes_available(client, db):
+    """Per-user /api/notifications/config & /test routes replaced old 501/404 stubs."""
+    clear_all_rate_limits()
     env = _create_env(db)
     _login(client, env["users"][ROLE_MANAGER].id)
 
-    assert client.get("/api/notifications/config").status_code == 404
-    assert client.post("/api/notifications/config", json={}).status_code == 404
-    assert client.post("/api/notifications/test").status_code == 404
+    assert client.get("/api/notifications/config").status_code == 200
+    assert client.post("/api/notifications/config", json={}).status_code == 405
+    assert client.post("/api/notifications/test").status_code == 400
 
 
 def test_direct_sql_check_constraints(db):
@@ -888,10 +900,11 @@ def test_step10_done_when_end_to_end_journey(client, db, mock_credentials, freez
 
     _login(client, mgr.id)
 
-    # 1. Manager saves notification settings
+    # 1. Manager saves mine notification settings + own per-user Telegram credentials
+    _add_user_telegram(db, mgr.id)
+    db.commit()
     settings_payload = {
-        "telegram_enabled": True,
-        "telegram_chat_id": FAKE_DEST_TELEGRAM,
+        "telegram_enabled": False,
         "whatsapp_enabled": True,
         "whatsapp_to": FAKE_DEST_WHATSAPP,
         "webhook_enabled": True,

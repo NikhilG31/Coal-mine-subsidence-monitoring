@@ -14,7 +14,6 @@ import httpx
 
 from app.config import (
     NOTIFY_HTTP_TIMEOUT_S,
-    TELEGRAM_BOT_TOKEN,
     TWILIO_ACCOUNT_SID,
     TWILIO_AUTH_TOKEN,
     TWILIO_WHATSAPP_FROM,
@@ -23,6 +22,9 @@ from app.config import (
 from app.services.webhook_guard import validate_webhook_url
 
 logger = logging.getLogger(__name__)
+# Suppress httpx/httpcore INFO logs so full api.telegram.org/bot<token> URLs are never logged.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 __all__ = ["SendResult", "send", "verify_webhook_signature"]
 
@@ -35,29 +37,42 @@ class SendResult:
     detail: str
 
 
-def _scrub_secrets(text: str) -> str:
+def _scrub_secrets(text: str, extra_secrets: tuple = ()) -> str:
     """Removes sensitive credentials and secrets from logs and diagnostic texts."""
     for secret in (
-        TELEGRAM_BOT_TOKEN,
         TWILIO_ACCOUNT_SID,
         TWILIO_AUTH_TOKEN,
         WEBHOOK_SIGNING_SECRET,
+        *extra_secrets,
     ):
-        if secret and secret.strip():
-            text = text.replace(secret.strip(), "[REDACTED]")
+        if secret and str(secret).strip():
+            text = text.replace(str(secret).strip(), "[REDACTED]")
     return text
+
+
+def _extract_telegram_error_description(resp: httpx.Response) -> str:
+    """Safely extracts the concise Telegram API error description from a JSON response."""
+    try:
+        data = resp.json()
+        if isinstance(data, dict) and data.get("description"):
+            return str(data["description"])[:120]
+    except Exception:
+        pass
+    return ""
 
 
 def _send_telegram(
     destination: str,
     message: str,
+    bot_token: Optional[str] = None,
     transport: Optional[httpx.BaseTransport] = None,
 ) -> SendResult:
-    """Dispatches plain text alert to Telegram bot sendMessage endpoint."""
-    if not TELEGRAM_BOT_TOKEN:
-        return SendResult(ok=False, retryable=False, detail="Telegram not configured")
+    """Dispatches plain text alert to api.telegram.org over HTTPS using the user's bot token."""
+    token = (bot_token or "").strip()
+    if not token:
+        return SendResult(ok=False, retryable=False, detail="Telegram not configured for user")
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {"chat_id": destination, "text": message}
 
     try:
@@ -76,17 +91,38 @@ def _send_telegram(
             return SendResult(ok=True, retryable=False, detail=f"HTTP {resp.status_code}")
 
         if resp.status_code == 429:
-            return SendResult(ok=False, retryable=True, detail="HTTP 429")
+            return SendResult(ok=False, retryable=True, detail="HTTP 429 rate limited by Telegram")
+
+        if resp.status_code in (401, 404):
+            return SendResult(
+                ok=False,
+                retryable=False,
+                detail=f"HTTP {resp.status_code}: Invalid Telegram bot token",
+            )
+
+        if resp.status_code == 403:
+            return SendResult(
+                ok=False,
+                retryable=False,
+                detail="HTTP 403: Telegram bot blocked by recipient or missing chat permission",
+            )
 
         if 400 <= resp.status_code < 500:
+            desc = _scrub_secrets(_extract_telegram_error_description(resp), (token, destination))
+            if desc:
+                return SendResult(
+                    ok=False,
+                    retryable=False,
+                    detail=f"HTTP {resp.status_code}: Wrong chat ID or request rejected ({desc})"[:200],
+                )
             return SendResult(ok=False, retryable=False, detail=f"HTTP {resp.status_code}")
 
         return SendResult(ok=False, retryable=True, detail=f"HTTP {resp.status_code}")
 
     except (httpx.TimeoutException, httpx.NetworkError) as exc:
-        return SendResult(ok=False, retryable=True, detail=exc.__class__.__name__)
+        return SendResult(ok=False, retryable=True, detail=_scrub_secrets(exc.__class__.__name__, (token, destination)))
     except Exception as exc:
-        sanitized = _scrub_secrets(exc.__class__.__name__)[:200]
+        sanitized = _scrub_secrets(exc.__class__.__name__, (token, destination))[:200]
         return SendResult(ok=False, retryable=False, detail=sanitized)
 
 
@@ -235,10 +271,11 @@ def send(
     transport: Optional[httpx.BaseTransport] = None,
     resolver: Optional[Callable[[str], List[str]]] = None,
     extra_payload: Optional[Dict[str, Any]] = None,
+    bot_token: Optional[str] = None,
 ) -> SendResult:
     """Dispatches notification across specified channel adapter with sanitised outcome detail."""
     if channel == "telegram":
-        return _send_telegram(destination, message, transport=transport)
+        return _send_telegram(destination, message, bot_token=bot_token, transport=transport)
     elif channel == "whatsapp":
         return _send_whatsapp(destination, message, transport=transport)
     elif channel == "webhook":

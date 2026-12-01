@@ -10,6 +10,7 @@ import urllib.parse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 TELEGRAM_CHAT_ID_REGEX = re.compile(r"^(-?[0-9]{1,20}|@[A-Za-z0-9_]{5,32})$")
+TELEGRAM_BOT_TOKEN_REGEX = re.compile(r"^[0-9]{5,15}:[A-Za-z0-9_-]{20,64}$")
 WHATSAPP_TO_REGEX = re.compile(r"^\+[1-9][0-9]{6,14}$")
 
 
@@ -115,3 +116,31 @@ class NotificationTestResponse(BaseModel):
 
     message: str
     ids: List[int]
+
+
+class UserTelegramConfigRequest(BaseModel):
+    """Payload for any authenticated user to configure their own Telegram bot token and chat ID."""
+    model_config = ConfigDict(extra="forbid")
+
+    bot_token: Optional[str] = None
+    chat_id: Optional[str] = None
+    enabled: bool = True
+
+
+class UserTelegramConfigResponse(BaseModel):
+    """Masked per-user Telegram configuration response (never exposes the raw bot token)."""
+    model_config = ConfigDict(extra="forbid")
+
+    configured: bool
+    enabled: bool
+    bot_token_masked: Optional[str] = None
+    chat_id: Optional[str] = None
+    updated_at: Optional[datetime.datetime] = None
+
+
+class UserTelegramTestResponse(BaseModel):
+    """Result of sending a live test message through the user's own Telegram bot."""
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    detail: str

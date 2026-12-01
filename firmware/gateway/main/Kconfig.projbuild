@@ -1,0 +1,72 @@
+menu "Mine Subsidence Gateway Configuration"
+
+    config GATEWAY_WIFI_SSID
+        string "Default Wi-Fi SSID (fallback when NVS is unset)"
+        default ""
+        help
+            Optional compile-time fallback Wi-Fi SSID. Leave empty and provision via
+            the USB serial console ('set-wifi <ssid> [password]') to keep secrets
+            out of source control and firmware binaries.
+
+    config GATEWAY_WIFI_PASS
+        string "Default Wi-Fi Password (fallback when NVS is unset)"
+        default ""
+        help
+            Optional compile-time fallback Wi-Fi password. Prefer NVS provisioning via
+            'set-wifi' on the serial console.
+
+    config GATEWAY_SERVER_URL
+        string "Default Ingest URL (fallback when NVS is unset)"
+        default "https://monitor.example.com/api/ingest"
+        help
+            Full HTTP or HTTPS URL of the FastAPI /api/ingest endpoint. Can be
+            overridden at runtime in NVS via 'set-server <url>'.
+
+    config GATEWAY_API_KEY
+        string "Default X-Gateway-Key (fallback when NVS is unset)"
+        default ""
+        help
+            Optional compile-time fallback gateway API key. Prefer NVS provisioning
+            via 'set-key <api_key>' on the serial console.
+
+    config GATEWAY_WIFI_CHANNEL
+        int "Default ESP-NOW / Wi-Fi Channel"
+        range 1 14
+        default 7
+        help
+            Radio channel shared with ESP-NOW sensor nodes (must match router channel
+            when connected to Wi-Fi).
+
+    config GATEWAY_MAX_NODES
+        int "Maximum Registered Nodes per Gateway"
+        range 1 20
+        default 10
+        help
+            Maximum number of sensor nodes stored in NVS registry. ESP-NOW supports at
+            most 20 total peers per device.
+
+    config GATEWAY_RING_BUF_CAP
+        int "Store-and-Forward Ring Buffer Capacity (packets)"
+        range 16 512
+        default 64
+        help
+            Number of 38-byte telemetry packets buffered in RAM while Wi-Fi or the
+            ingest server is unreachable. Oldest normal packets are overwritten when full;
+            SOS alerts use a separate priority queue.
+
+    config GATEWAY_LOCK_REGISTRATION
+        bool "Lock New Node Auto-Registration by Default"
+        default n
+        help
+            When enabled, unknown sensor MAC addresses are ignored unless unlocked via
+            serial console ('reg-lock 0').
+
+    config GATEWAY_LOCAL_SIREN_ON_CRIT
+        bool "Trigger Local Node Buzzer on SOS or Critical Level"
+        default y
+        help
+            When enabled, the gateway locally sends CMD_BUZZER_ON (seq 0) to the
+            reporting node if sos_active is set or danger_level == 3, without waiting
+            for the server round-trip.
+
+endmenu

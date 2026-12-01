@@ -131,7 +131,7 @@ async function loadCurrentMineSettings() {
     // Server-unconfigured channels banner
     const conf = settings.channels_configured || {};
     const unconfigured = [];
-    if (!conf.telegram) unconfigured.push("Telegram (TELEGRAM_BOT_TOKEN)");
+    if (!conf.telegram) unconfigured.push("Telegram encryption key (TELEGRAM_ENCRYPTION_KEY)");
     if (!conf.whatsapp) unconfigured.push("WhatsApp (TWILIO credentials)");
     if (!conf.webhook) unconfigured.push("Webhook (WEBHOOK_SIGNING_SECRET)");
 
@@ -246,5 +246,142 @@ async function loadDeliveryLog() {
   } catch (err) {
     console.error("Error loading notification delivery log:", err);
     container.innerHTML = `<div style="color:var(--danger); font-size:12px; padding:8px;">Failed to load delivery log: ${escapeNotifHtml(err.message)}</div>`;
+  }
+}
+
+// =============================================================================
+// PER-USER TELEGRAM NOTIFICATION SETTINGS (ALL ROLES)
+// =============================================================================
+
+async function openMyNotifModal() {
+  const modal = document.getElementById("myNotifModal");
+  if (!modal) return;
+  modal.classList.add("open");
+  const resEl = document.getElementById("myTgTestResult");
+  if (resEl) {
+    resEl.style.display = "none";
+    resEl.textContent = "";
+  }
+  await loadMyTelegramConfig();
+}
+
+function closeMyNotifModal() {
+  const modal = document.getElementById("myNotifModal");
+  if (modal) modal.classList.remove("open");
+}
+
+async function loadMyTelegramConfig() {
+  const banner = document.getElementById("myTelegramStatusBanner");
+  const tokInput = document.getElementById("myTgBotToken");
+  const chatInput = document.getElementById("myTgChatId");
+  const enabledInput = document.getElementById("myTgEnabled");
+  try {
+    const cfg = await apiFetch("/api/notifications/config");
+    if (tokInput) tokInput.value = "";
+    if (chatInput) chatInput.value = cfg.chat_id || "";
+    if (enabledInput) enabledInput.checked = cfg.configured ? !!cfg.enabled : true;
+
+    if (banner) {
+      if (cfg.configured) {
+        const badge = cfg.enabled
+          ? '<span style="color:#15803d; font-weight:700;">Configured &amp; Enabled</span>'
+          : '<span style="color:#b45309; font-weight:700;">Configured (Paused)</span>';
+        banner.innerHTML = `Status: ${badge} | Token: <code>${escapeNotifHtml(cfg.bot_token_masked || "")}</code>`;
+      } else {
+        banner.innerHTML = 'Status: <span style="color:#b91c1c; font-weight:700;">Not configured</span> — enter your bot token &amp; chat ID below.';
+      }
+    }
+  } catch (err) {
+    if (banner) {
+      banner.innerHTML = `<span style="color:var(--danger);">Failed to load config: ${escapeNotifHtml(err.message)}</span>`;
+    }
+  }
+}
+
+async function handleSaveMyTelegram(event) {
+  event.preventDefault();
+  const tokVal = (document.getElementById("myTgBotToken")?.value || "").trim();
+  const chatVal = (document.getElementById("myTgChatId")?.value || "").trim();
+  const enabledVal = !!document.getElementById("myTgEnabled")?.checked;
+
+  const payload = {
+    chat_id: chatVal || null,
+    enabled: enabledVal,
+  };
+  if (tokVal) payload.bot_token = tokVal;
+
+  const resEl = document.getElementById("myTgTestResult");
+  try {
+    await apiFetch("/api/notifications/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+    await loadMyTelegramConfig();
+    if (resEl) {
+      resEl.style.display = "block";
+      resEl.style.background = "#dcfce7";
+      resEl.style.color = "#14532d";
+      resEl.textContent = "Saved your Telegram configuration securely.";
+    }
+  } catch (err) {
+    if (resEl) {
+      resEl.style.display = "block";
+      resEl.style.background = "#fee2e2";
+      resEl.style.color = "#7f1d1d";
+      resEl.textContent = "Save failed: " + err.message;
+    }
+  }
+}
+
+async function handleClearMyTelegram() {
+  if (!confirm("Remove your saved Telegram bot token and chat ID?")) return;
+  const resEl = document.getElementById("myTgTestResult");
+  try {
+    await apiFetch("/api/notifications/config", { method: "DELETE" });
+    await loadMyTelegramConfig();
+    if (resEl) {
+      resEl.style.display = "block";
+      resEl.style.background = "#fef3c7";
+      resEl.style.color = "#78350f";
+      resEl.textContent = "Your Telegram credentials were cleared.";
+    }
+  } catch (err) {
+    if (resEl) {
+      resEl.style.display = "block";
+      resEl.style.background = "#fee2e2";
+      resEl.style.color = "#7f1d1d";
+      resEl.textContent = "Clear failed: " + err.message;
+    }
+  }
+}
+
+async function handleTestMyTelegram() {
+  const resEl = document.getElementById("myTgTestResult");
+  if (resEl) {
+    resEl.style.display = "block";
+    resEl.style.background = "#e0f2fe";
+    resEl.style.color = "#0c4a6e";
+    resEl.textContent = "Sending test message via Telegram...";
+  }
+  try {
+    const res = await apiFetch("/api/notifications/test", { method: "POST" });
+    if (resEl) {
+      if (res.ok) {
+        resEl.style.background = "#dcfce7";
+        resEl.style.color = "#14532d";
+        resEl.textContent = `Test succeeded (${res.detail}). Check your Telegram chat.`;
+      } else {
+        resEl.style.background = "#fee2e2";
+        resEl.style.color = "#7f1d1d";
+        resEl.textContent = `Test failed: ${res.detail}`;
+      }
+    }
+  } catch (err) {
+    if (resEl) {
+      resEl.style.display = "block";
+      resEl.style.background = "#fee2e2";
+      resEl.style.color = "#7f1d1d";
+      resEl.textContent = `Test failed: ${err.message}`;
+    }
   }
 }

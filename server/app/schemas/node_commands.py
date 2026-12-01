@@ -24,6 +24,7 @@ class NodeCommandResponse(BaseModel):
     seq: int
     expires_at: str
     status: str = "pending"
+    status_detail: Optional[str] = None
 
 
 class NodeCommandItem(BaseModel):
@@ -37,7 +38,8 @@ class NodeCommandItem(BaseModel):
     created_at: str
     expires_at: str
     acked_at: Optional[str] = None
-    status: str  # "pending" | "acked" | "expired" | "superseded"
+    status: str  # "pending" | "acked" | "expired" | "superseded" | "withheld"
+    status_detail: Optional[str] = None
 
 
 class NodeCommandsListResponse(BaseModel):
