@@ -32,15 +32,56 @@ LEVEL_COLORS: Dict[str, str] = {
 TILT_THRESHOLDS: List[Tuple[float, int]] = [(2.0, 3), (1.0, 2), (0.5, 1)]
 VIB_THRESHOLDS: List[Tuple[float, int]] = [(0.30, 3), (0.15, 2), (0.05, 1)]
 
+# SW160 shock Watch escalation rules (level 1 only, never Warning/Critical alone):
+# - Consecutive shock persistence: requires N consecutive shock=True packets
+# - Cross-sensor corroboration: shock=True + borderline MPU-6050 tilt or vibration
+SHOCK_CONSECUTIVE_REQUIRED: int = 2
+SHOCK_CONSECUTIVE_MAX_GAP_S: float = 60.0
+SHOCK_CORROBORATE_TILT_DEG: float = 0.3
+SHOCK_CORROBORATE_VIB_G: float = 0.03
 
-def classify_hazard(tilt_x: float, tilt_y: float, vib_rms: float) -> int:
+
+def is_shock_watch_elevated(
+    tilt_x: float,
+    tilt_y: float,
+    vib_rms: float,
+    shock: bool = False,
+    prior_consecutive_shocks: int = 0,
+) -> bool:
+    """Returns True when SW160 shock should elevate an otherwise-normal reading to Watch (1).
+
+    Triggers only when:
+    - shock is True for at least SHOCK_CONSECUTIVE_REQUIRED consecutive readings, OR
+    - shock is True alongside borderline MPU-6050 tilt (>= 0.3°) or vibration (>= 0.03g).
+    """
+    if not shock:
+        return False
+
+    if prior_consecutive_shocks >= (SHOCK_CONSECUTIVE_REQUIRED - 1):
+        return True
+
+    tilt_val = max(abs(float(tilt_x)), abs(float(tilt_y)))
+    vib_val = float(vib_rms)
+    return tilt_val >= SHOCK_CORROBORATE_TILT_DEG or vib_val >= SHOCK_CORROBORATE_VIB_G
+
+
+def classify_hazard(
+    tilt_x: float,
+    tilt_y: float,
+    vib_rms: float,
+    *,
+    shock: bool = False,
+    prior_consecutive_shocks: int = 0,
+) -> int:
     """Pure rule-based hazard classifier returning severity level 0..3.
 
     Rules:
     - tilt = max(|tilt_x|, |tilt_y|). (No resultant)
     - Per metric, level = highest threshold value is >= (inclusive at all thresholds).
     - level = max(tilt_level, vib_level).
-    - SW160 shock flag does NOT change level.
+    - Isolated SW160 shock=True does NOT change level; consecutive shocks (>= 2) or
+      shock corroborated by borderline tilt (>= 0.3°) / vibration (>= 0.03g) elevates
+      level 0 -> 1 (Watch), never higher.
     - No hysteresis.
     """
     tilt_val = max(abs(float(tilt_x)), abs(float(tilt_y)))
@@ -58,7 +99,17 @@ def classify_hazard(tilt_x: float, tilt_y: float, vib_rms: float) -> int:
             vib_level = lvl
             break
 
-    return max(tilt_level, vib_level)
+    base_level = max(tilt_level, vib_level)
+    if base_level == 0 and is_shock_watch_elevated(
+        tilt_val,
+        0.0,
+        vib_val,
+        shock=shock,
+        prior_consecutive_shocks=prior_consecutive_shocks,
+    ):
+        return 1
+
+    return base_level
 
 
 def get_hazard_details(
@@ -68,6 +119,9 @@ def get_hazard_details(
     shock: bool = False,
     batt_v: Optional[float] = None,
     batt_pct: Optional[float] = None,
+    *,
+    prior_consecutive_shocks: int = 0,
+    stored_level: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Computes full diagnostic details (status, score, reasons, color) from the single classifier."""
     tx = float(tilt_x)
@@ -75,13 +129,35 @@ def get_hazard_details(
     tilt_val = max(abs(tx), abs(ty))
     vm = float(vib_rms)
 
-    level = classify_hazard(tx, ty, vm)
+    base_level = classify_hazard(tx, ty, vm)
+    corroborated_shock = bool(shock) and (
+        tilt_val >= SHOCK_CORROBORATE_TILT_DEG or vm >= SHOCK_CORROBORATE_VIB_G
+    )
+    effective_prior_shocks = prior_consecutive_shocks
+    if (
+        effective_prior_shocks == 0
+        and stored_level == 1
+        and base_level == 0
+        and bool(shock)
+        and not corroborated_shock
+    ):
+        effective_prior_shocks = SHOCK_CONSECUTIVE_REQUIRED - 1
+
+    level = classify_hazard(
+        tx,
+        ty,
+        vm,
+        shock=bool(shock),
+        prior_consecutive_shocks=effective_prior_shocks,
+    )
+    shock_elevated = base_level == 0 and level == 1
     status_str = LEVEL_INT_TO_STR[level]
 
     # Normalized risk score 0.0 to 1.0
     tilt_norm = min(1.0, tilt_val / 2.5)
     vib_norm = min(1.0, vm / 0.4)
-    score = round(max(tilt_norm, vib_norm), 3)
+    shock_floor = 0.2 if shock_elevated else 0.0
+    score = round(max(tilt_norm, vib_norm, shock_floor), 3)
 
     reasons: List[str] = []
     # Tilt diagnostics
@@ -101,7 +177,16 @@ def get_hazard_details(
         reasons.append(f"Watch vibration RMS: {vm:.3f}g (0.05g - 0.15g)")
 
     if shock:
-        reasons.append("SW160 shock sensor triggered")
+        if shock_elevated and effective_prior_shocks >= (SHOCK_CONSECUTIVE_REQUIRED - 1):
+            reasons.append(
+                f"SW160 shock sensor triggered ({effective_prior_shocks + 1} consecutive readings -> Watch)"
+            )
+        elif shock_elevated and corroborated_shock:
+            reasons.append(
+                "SW160 shock sensor triggered with borderline tilt/vibration (-> Watch)"
+            )
+        else:
+            reasons.append("SW160 shock sensor triggered")
 
     if not reasons:
         reasons.append("All subsidence metrics within baseline thresholds")

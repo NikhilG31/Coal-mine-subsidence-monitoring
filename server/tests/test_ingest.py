@@ -280,3 +280,66 @@ def test_simulator_reset_counter():
 
     assert sent_counters == [101, 102, 0, 1]
 
+
+def test_shock_ingest_isolated_vs_consecutive_and_corroborated(client, db, freeze_clock):
+    """Verifies SW160 Watch escalation on consecutive or corroborated shocks, ignoring isolated bumps/duplicates."""
+    from app.models.hazard_event import HazardEvent
+
+    gw, key = setup_gateway(db)
+    headers = {"Content-Type": "application/octet-stream", "X-Gateway-Key": key}
+    t0 = datetime.datetime(2030, 9, 2, 10, 0, tzinfo=datetime.timezone.utc)
+
+    # 1. Node 10: isolated shock (normal tilt/vib) -> stays level 0 (normal)
+    freeze_clock(t0)
+    pkt1 = pack_gateway_packet(gw.mac, 10, 1, 0.1, 0.1, 0.01, True, 4.0, 90.0)
+    assert client.post("/api/ingest", content=pkt1, headers=headers).status_code == 200
+
+    node10 = db.query(Node).filter(Node.gateway_id == gw.id, Node.node_no == 10).first()
+    assert node10.status == "normal"
+    assert db.query(HazardEvent).filter(HazardEvent.node_id == node10.id).count() == 0
+
+    # Duplicate of pkt1 within 4s must NOT count as a second consecutive shock
+    freeze_clock(t0 + datetime.timedelta(seconds=2))
+    assert client.post("/api/ingest", content=pkt1, headers=headers).status_code == 200
+    db.refresh(node10)
+    assert node10.status == "normal"
+    assert db.query(Reading).filter(Reading.node_id == node10.id).count() == 1
+
+    # 2. Second consecutive shock 5s later -> escalates to level 1 (watch)
+    freeze_clock(t0 + datetime.timedelta(seconds=5))
+    pkt2 = pack_gateway_packet(gw.mac, 10, 2, 0.1, 0.1, 0.01, True, 4.0, 90.0)
+    assert client.post("/api/ingest", content=pkt2, headers=headers).status_code == 200
+    db.refresh(node10)
+    assert node10.status == "watch"
+    ev = db.query(HazardEvent).filter(HazardEvent.node_id == node10.id).one()
+    assert ev.prev_level == 0
+    assert ev.new_level == 1
+    assert ev.event_type == "escalation"
+    assert ev.shock is True
+
+    # 3. Clear shock 5s later -> recovers to normal
+    freeze_clock(t0 + datetime.timedelta(seconds=10))
+    pkt3 = pack_gateway_packet(gw.mac, 10, 3, 0.1, 0.1, 0.01, False, 4.0, 90.0)
+    assert client.post("/api/ingest", content=pkt3, headers=headers).status_code == 200
+    db.refresh(node10)
+    assert node10.status == "normal"
+
+    # 4. Node 11: single shock corroborated by borderline vib (0.035g >= 0.03g) -> immediately Watch (1)
+    freeze_clock(t0 + datetime.timedelta(seconds=15))
+    pkt_corr = pack_gateway_packet(gw.mac, 11, 1, 0.05, 0.05, 0.035, True, 4.0, 90.0)
+    assert client.post("/api/ingest", content=pkt_corr, headers=headers).status_code == 200
+    node11 = db.query(Node).filter(Node.gateway_id == gw.id, Node.node_no == 11).first()
+    assert node11.status == "watch"
+
+    # 5. Node 12: shock after a >60s gap from an older shock -> treated as isolated (normal)
+    freeze_clock(t0)
+    pkt_old = pack_gateway_packet(gw.mac, 12, 1, 0.05, 0.05, 0.01, True, 4.0, 90.0)
+    assert client.post("/api/ingest", content=pkt_old, headers=headers).status_code == 200
+
+    freeze_clock(t0 + datetime.timedelta(seconds=90))
+    pkt_new = pack_gateway_packet(gw.mac, 12, 2, 0.05, 0.05, 0.01, True, 4.0, 90.0)
+    assert client.post("/api/ingest", content=pkt_new, headers=headers).status_code == 200
+    node12 = db.query(Node).filter(Node.gateway_id == gw.id, Node.node_no == 12).first()
+    assert node12.status == "normal"
+
+

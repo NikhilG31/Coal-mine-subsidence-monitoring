@@ -69,6 +69,7 @@ def serialize_node(
         shock=vd,
         batt_v=bv,
         batt_pct=batt_pct,
+        stored_level=latest_reading.level if latest_reading else None,
     )
 
     return {

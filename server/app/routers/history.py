@@ -82,6 +82,7 @@ def api_history(
             shock=r.shock,
             batt_v=r.batt_v,
             batt_pct=r.batt_pct,
+            stored_level=r.level,
         )
         gw_name = r.node.gateway.name if (r.node and r.node.gateway) else "Gateway"
         gw_mac = r.node.gateway.mac if (r.node and r.node.gateway) else "UNKNOWN"

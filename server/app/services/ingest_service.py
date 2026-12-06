@@ -14,6 +14,8 @@ from app.models.node import Node
 from app.models.reading import Reading
 from app.services.hazard_classifier import (
     LEVEL_INT_TO_STR,
+    SHOCK_CONSECUTIVE_MAX_GAP_S,
+    SHOCK_CONSECUTIVE_REQUIRED,
     classify_hazard,
 )
 from app.services.hazard_event_service import (
@@ -95,11 +97,7 @@ def process_telemetry_packet(
     tilt_x = float(tilt_x) - float(node.tilt_x_offset or 0.0)
     tilt_y = float(tilt_y) - float(node.tilt_y_offset or 0.0)
 
-    # 3. Independent server-side hazard classification
-    computed_level = classify_hazard(tilt_x, tilt_y, vib_rms)
-    status_str = LEVEL_INT_TO_STR[computed_level]
-
-    # 4. Deduplication rule for boot_id = 0:
+    # 3. Deduplication rule for boot_id = 0:
     # A reading is classified as duplicate ONLY IF a row exists with same (node_id, boot_id=0, counter)
     # AND server reception delta |now - existing.ts| < 4.0 seconds.
     last_reading = (
@@ -126,6 +124,37 @@ def process_telemetry_packet(
         delta = abs((reception_time - last_reading.ts).total_seconds())
         if delta < 4.0:
             is_duplicate = True
+
+    # 4. Independent server-side hazard classification (with SW160 Watch escalation)
+    if is_duplicate and last_reading is not None:
+        computed_level = last_reading.level
+    else:
+        prior_consecutive_shocks = 0
+        if shock and SHOCK_CONSECUTIVE_REQUIRED > 1:
+            recent_readings = (
+                db.query(Reading.shock, Reading.ts)
+                .filter(Reading.node_id == node.id)
+                .order_by(Reading.ts.desc(), Reading.id.desc())
+                .limit(SHOCK_CONSECUTIVE_REQUIRED - 1)
+                .all()
+            )
+            ref_ts = reception_time
+            for prev_shock, prev_ts in recent_readings:
+                if not prev_shock or prev_ts is None:
+                    break
+                if abs((ref_ts - prev_ts).total_seconds()) > SHOCK_CONSECUTIVE_MAX_GAP_S:
+                    break
+                prior_consecutive_shocks += 1
+                ref_ts = prev_ts
+
+        computed_level = classify_hazard(
+            tilt_x,
+            tilt_y,
+            vib_rms,
+            shock=shock,
+            prior_consecutive_shocks=prior_consecutive_shocks,
+        )
+    status_str = LEVEL_INT_TO_STR[computed_level]
 
     # 5. Update latest node metadata
     node.last_seen_at = reception_time
