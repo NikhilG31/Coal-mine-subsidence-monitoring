@@ -37,4 +37,35 @@ menu "Mine Subsidence Sensor Node Configuration"
             Continuous hold duration required on the recalibration button (GPIO 18)
             before resetting the tilt baseline.
 
+    config NODE_BATTERY_ADC_GPIO
+        int "Battery Voltage Divider ADC1 GPIO Pin"
+        range 32 39
+        default 34
+        help
+            ESP32 ADC1 GPIO connected to the battery voltage divider midpoint.
+            Use an ADC1 pin (GPIO 32-39; 34 recommended) because ADC2 cannot
+            be used concurrently with Wi-Fi / ESP-NOW.
+
+    config NODE_BATTERY_DIVIDER_RATIO_X1000
+        int "Battery Voltage Divider Ratio (x1000)"
+        range 1000 5000
+        default 2000
+        help
+            Multiplier applied to the ADC pin voltage in thousandths:
+            ((R1 + R2) / R2) * 1000. For equal 100k + 100k resistors, use 2000.
+
+    config NODE_BATTERY_FULL_MV
+        int "Battery Full Charge Voltage (mV)"
+        range 3200 5000
+        default 4200
+        help
+            Cell voltage corresponding to 100% charge (4200 mV for 3.7V Li-ion).
+
+    config NODE_BATTERY_EMPTY_MV
+        int "Battery Empty Cutoff Voltage (mV)"
+        range 2500 4000
+        default 3000
+        help
+            Cell voltage corresponding to 0% charge (3000 mV for 3.7V Li-ion).
+
 endmenu

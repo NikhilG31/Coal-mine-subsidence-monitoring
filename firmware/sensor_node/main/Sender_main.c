@@ -6,6 +6,9 @@
 
 #include "driver/gpio.h"
 #include "driver/i2c.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
@@ -21,8 +24,8 @@
 
 static const char *TAG = "espnow_sensor";
 
-#define I2C_MASTER_SCL_IO          22
-#define I2C_MASTER_SDA_IO          21
+#define I2C_MASTER_SCL_IO          21
+#define I2C_MASTER_SDA_IO          22
 #define I2C_MASTER_NUM             I2C_NUM_0
 #define I2C_MASTER_FREQ_HZ         100000
 #define I2C_MASTER_TX_BUF_DISABLE  0
@@ -67,6 +70,13 @@ _Static_assert(SEND_INTERVAL_FAST_MS > MEASUREMENT_WINDOW_MS,
 #define PLACEHOLDER_BATTERY_VOLTAGE     3.85f
 #define PLACEHOLDER_BATTERY_PERCENTAGE  82.0f
 
+#define BATT_ADC_GPIO                 CONFIG_NODE_BATTERY_ADC_GPIO
+#define BATT_DIVIDER_RATIO            ((float)CONFIG_NODE_BATTERY_DIVIDER_RATIO_X1000 / 1000.0f)
+#define BATT_FULL_MV                  ((float)CONFIG_NODE_BATTERY_FULL_MV)
+#define BATT_EMPTY_MV                 ((float)CONFIG_NODE_BATTERY_EMPTY_MV)
+#define BATT_ADC_SAMPLES              16
+#define BATT_EMA_ALPHA                0.25f
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -86,8 +96,8 @@ typedef struct __attribute__((packed)) {
     float    tiltY;                 /* Roll change from startup baseline */
     float    vibration_magnitude;   /* MPU6050 vibration RMS in g */
     bool     vibration_detected;    /* Direct SW160 digital state */
-    float    battery_voltage;       /* Temporary placeholder */
-    float    battery_percentage;    /* Temporary placeholder */
+    float    battery_voltage;       /* Measured battery voltage (V) */
+    float    battery_percentage;    /* Estimated battery state of charge (%) */
     bool     sos_active;            /* true = SOS button was held >= 2s */
     uint8_t  danger_level;          /* 0 normal, 1 watch, 2 warning, 3 critical */
     bool     fast_mode;             /* true = reporting every 2 s */
@@ -110,6 +120,169 @@ static TaskHandle_t      sos_task_handle = NULL;
 static SemaphoreHandle_t espnow_tx_mux   = NULL;
 static SemaphoreHandle_t tx_ack_sem      = NULL;
 static volatile bool     last_tx_success = false;
+
+static adc_oneshot_unit_handle_t batt_adc_handle  = NULL;
+static adc_cali_handle_t         batt_cali_handle = NULL;
+static adc_channel_t             batt_adc_channel = ADC_CHANNEL_6;
+static bool                      batt_adc_ready   = false;
+static float                     batt_ema_mv      = 0.0f;
+static bool                      batt_ema_seeded  = false;
+
+/* ------------------------------------------------------------------------- */
+/* Battery ADC monitoring                                                    */
+/* ------------------------------------------------------------------------- */
+
+static void battery_adc_init(void)
+{
+    adc_unit_t unit = ADC_UNIT_1;
+    adc_channel_t chan = ADC_CHANNEL_6;
+
+    esp_err_t err = adc_oneshot_io_to_channel(BATT_ADC_GPIO, &unit, &chan);
+    if (err != ESP_OK || unit != ADC_UNIT_1) {
+        ESP_LOGE(TAG, "GPIO %d is not a valid ADC1 pin (%s); battery ADC disabled",
+                 BATT_ADC_GPIO, esp_err_to_name(err));
+        return;
+    }
+
+    adc_oneshot_unit_init_cfg_t unit_cfg = {
+        .unit_id = unit,
+        .ulp_mode = ADC_ULP_MODE_DISABLE,
+    };
+    err = adc_oneshot_new_unit(&unit_cfg, &batt_adc_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ADC1 init failed (%s); battery ADC disabled", esp_err_to_name(err));
+        return;
+    }
+
+    adc_oneshot_chan_cfg_t chan_cfg = {
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    err = adc_oneshot_config_channel(batt_adc_handle, chan, &chan_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ADC1 channel config failed (%s); battery ADC disabled",
+                 esp_err_to_name(err));
+        adc_oneshot_del_unit(batt_adc_handle);
+        batt_adc_handle = NULL;
+        return;
+    }
+
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    adc_cali_curve_fitting_config_t cal_cfg = {
+        .unit_id = unit,
+        .chan = chan,
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    if (adc_cali_create_scheme_curve_fitting(&cal_cfg, &batt_cali_handle) != ESP_OK) {
+        batt_cali_handle = NULL;
+    }
+#elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    adc_cali_line_fitting_config_t cal_cfg = {
+        .unit_id = unit,
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    if (adc_cali_create_scheme_line_fitting(&cal_cfg, &batt_cali_handle) != ESP_OK) {
+        batt_cali_handle = NULL;
+    }
+#endif
+
+    batt_adc_channel = chan;
+    batt_adc_ready = true;
+    ESP_LOGI(TAG, "Battery ADC ready on GPIO %d (ADC1 ch %d, ratio %.3fx, cal=%s)",
+             BATT_ADC_GPIO, (int)chan, BATT_DIVIDER_RATIO,
+             batt_cali_handle ? "efuse" : "raw-fallback");
+}
+
+static float battery_mv_to_pct(float mv)
+{
+    /* Piecewise-linear 3.7 V Li-ion discharge curve normalized over [EMPTY..FULL]. */
+    static const struct {
+        float frac;
+        float pct;
+    } lut[] = {
+        { 1.000f, 100.0f }, /* 4.20 V */
+        { 0.883f,  90.0f }, /* 4.06 V */
+        { 0.817f,  80.0f }, /* 3.98 V */
+        { 0.767f,  70.0f }, /* 3.92 V */
+        { 0.725f,  60.0f }, /* 3.87 V */
+        { 0.683f,  50.0f }, /* 3.82 V */
+        { 0.658f,  40.0f }, /* 3.79 V */
+        { 0.625f,  30.0f }, /* 3.75 V */
+        { 0.583f,  20.0f }, /* 3.70 V */
+        { 0.500f,  10.0f }, /* 3.60 V */
+        { 0.375f,   5.0f }, /* 3.45 V */
+        { 0.000f,   0.0f }, /* 3.00 V */
+    };
+
+    const float span = BATT_FULL_MV - BATT_EMPTY_MV;
+    if (span <= 0.0f) {
+        return 0.0f;
+    }
+
+    float frac = (mv - BATT_EMPTY_MV) / span;
+    if (frac >= 1.0f) {
+        return 100.0f;
+    }
+    if (frac <= 0.0f) {
+        return 0.0f;
+    }
+
+    for (size_t i = 0; i < (sizeof(lut) / sizeof(lut[0])) - 1; i++) {
+        if (frac >= lut[i + 1].frac) {
+            float seg = (frac - lut[i + 1].frac) / (lut[i].frac - lut[i + 1].frac);
+            return lut[i + 1].pct + seg * (lut[i].pct - lut[i + 1].pct);
+        }
+    }
+    return 0.0f;
+}
+
+static void read_battery_status(float *voltage_v, float *percentage)
+{
+    if (!batt_adc_ready || batt_adc_handle == NULL) {
+        *voltage_v = PLACEHOLDER_BATTERY_VOLTAGE;
+        *percentage = PLACEHOLDER_BATTERY_PERCENTAGE;
+        return;
+    }
+
+    int32_t sum_mv = 0;
+    int valid_samples = 0;
+
+    for (int i = 0; i < BATT_ADC_SAMPLES; i++) {
+        int raw = 0;
+        if (adc_oneshot_read(batt_adc_handle, batt_adc_channel, &raw) != ESP_OK) {
+            continue;
+        }
+        int pin_mv = 0;
+        if (batt_cali_handle != NULL &&
+            adc_cali_raw_to_voltage(batt_cali_handle, raw, &pin_mv) == ESP_OK) {
+            sum_mv += pin_mv;
+        } else {
+            sum_mv += (raw * 3300) / 4095;
+        }
+        valid_samples++;
+    }
+
+    if (valid_samples == 0) {
+        *voltage_v = batt_ema_seeded ? (batt_ema_mv / 1000.0f) : PLACEHOLDER_BATTERY_VOLTAGE;
+        *percentage = batt_ema_seeded ? battery_mv_to_pct(batt_ema_mv) : PLACEHOLDER_BATTERY_PERCENTAGE;
+        return;
+    }
+
+    float avg_pin_mv = (float)sum_mv / (float)valid_samples;
+    float batt_mv = avg_pin_mv * BATT_DIVIDER_RATIO;
+
+    if (!batt_ema_seeded) {
+        batt_ema_mv = batt_mv;
+        batt_ema_seeded = true;
+    } else {
+        batt_ema_mv = (BATT_EMA_ALPHA * batt_mv) + ((1.0f - BATT_EMA_ALPHA) * batt_ema_mv);
+    }
+
+    *voltage_v = batt_ema_mv / 1000.0f;
+    *percentage = battery_mv_to_pct(batt_ema_mv);
+}
 
 /* ------------------------------------------------------------------------- */
 /* Watchdog helpers                                                          */
@@ -805,12 +978,16 @@ void app_main(void)
     sw160_gpio_init();
     recalibrate_button_init();
     buzzer_init();
+    battery_adc_init();
     espnow_init();
 
     /* Seed the "latest reading" so an early SOS still has valid MAC/battery. */
+    float batt_v = PLACEHOLDER_BATTERY_VOLTAGE;
+    float batt_pct = PLACEHOLDER_BATTERY_PERCENTAGE;
+    read_battery_status(&batt_v, &batt_pct);
     memcpy(latest_packet.mac_address, sender_mac, sizeof(sender_mac));
-    latest_packet.battery_voltage = PLACEHOLDER_BATTERY_VOLTAGE;
-    latest_packet.battery_percentage = PLACEHOLDER_BATTERY_PERCENTAGE;
+    latest_packet.battery_voltage = batt_v;
+    latest_packet.battery_percentage = batt_pct;
 
     twdt_init_and_subscribe_current();
 
@@ -853,8 +1030,8 @@ void app_main(void)
 
     payload_t packet = {0};
     memcpy(packet.mac_address, sender_mac, sizeof(sender_mac));
-    packet.battery_voltage = PLACEHOLDER_BATTERY_VOLTAGE;
-    packet.battery_percentage = PLACEHOLDER_BATTERY_PERCENTAGE;
+    packet.battery_voltage = batt_v;
+    packet.battery_percentage = batt_pct;
 
     ESP_LOGI(TAG, "Sensor node ready. Normal interval: %d s; fast interval: %d s.",
              SEND_INTERVAL_NORMAL_MS / 1000, SEND_INTERVAL_FAST_MS / 1000);
@@ -948,8 +1125,9 @@ void app_main(void)
 
         packet.vibration_detected = sw160_take_event();
         packet.sos_active = sos_take_event();
-        packet.battery_voltage = PLACEHOLDER_BATTERY_VOLTAGE;
-        packet.battery_percentage = PLACEHOLDER_BATTERY_PERCENTAGE;
+        read_battery_status(&batt_v, &batt_pct);
+        packet.battery_voltage = batt_v;
+        packet.battery_percentage = batt_pct;
         packet.counter = next_packet_counter();
         fill_status_fields(&packet);
 
